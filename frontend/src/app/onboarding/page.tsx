@@ -74,12 +74,16 @@ export default function OnboardingPage() {
   // Build the company + twin. Shared by the verified-signup path and the
   // already-signed-in path.
   async function completeOnboarding() {
-    await onboarding.mutateAsync(form);
+    // With a CSV on the way, skip the placeholder twin so no risks are built
+    // on invented suppliers before the real ones arrive.
+    await onboarding.mutateAsync({ ...form, has_csv: Boolean(file) });
     if (file) {
       try {
         await uploadCsv.mutateAsync(file);
       } catch {
-        /* non-fatal: the profile-bootstrapped twin still works */
+        // The upload failed: fall back to a placeholder twin from the profile
+        // so the dashboard can still watch the company's countries.
+        await onboarding.mutateAsync({ ...form, has_csv: false });
       }
     }
     router.push("/dashboard");
@@ -298,7 +302,20 @@ export default function OnboardingPage() {
                   {file ? `Selected: ${file.name}` : "Drop CSV file here (optional)"}
                 </div>
                 <div className="mt-1 font-mono text-xs text-muted">
-                  columns: key,type,name,country,dependency_share,coverage_days,…
+                  columns: key,type,name,country,dependency_share,alt_suppliers,
+                  coverage_days,monthly_revenue,supplies,requires
+                </div>
+                <div className="mt-1 text-xs text-muted">
+                  List each supplier&apos;s component keys under &ldquo;supplies&rdquo;
+                  (separate with ;) so alerts reach the right supplier.{" "}
+                  <a
+                    href="/templates/supply-chain-template.csv"
+                    download
+                    className="text-accent underline underline-offset-2"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    Download a template
+                  </a>
                 </div>
                 <input
                   type="file"

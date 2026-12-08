@@ -6,7 +6,7 @@ Runs first in the agent layer. Judges each item on:
   * **supported** — concrete, verifiable reporting of an actual event, not vague
     speculation or hypotheticals.
 
-Uses the LLM (Nemotron) when configured; otherwise a transparent heuristic
+Uses the configured LLM when one is live; otherwise a transparent heuristic
 (source reputation + speculation/clickbait language) so it always runs offline.
 """
 from __future__ import annotations
@@ -31,10 +31,21 @@ _CLICKBAIT = (
     "horoscope", "celebrity", "goes viral", "top 10 memes", "prank", "!!!",
 )
 _TRUSTED = (
-    "reuters", "bloomberg", "ft", "financial times", "wsj", "wall street", "bbc",
-    "nikkei", "lloyd", "gcaptain", "freightwaves", "splash247", "supply chain",
-    "scmp", "guardian", "cnbc", "ap", "associated press", "nytimes", "the times",
+    "reuters", "bloomberg", "ft", "financial times", "wsj", "wall street journal",
+    "bbc", "nikkei", "lloyd's list", "lloyds list", "gcaptain", "freightwaves",
+    "splash247", "supply chain dive", "scmp", "south china morning post",
+    "guardian", "cnbc", "ap", "ap news", "apnews", "associated press", "nytimes",
+    "new york times", "the times",
 )
+# Matched as whole words / domain labels, so "ap" doesn't trust "Japan Today"
+# or "rap-gossip", and "ft" doesn't trust "Swift Daily" or "Craft Brewing".
+_TRUSTED_RE = re.compile(
+    r"(?<![a-z0-9])(" + "|".join(re.escape(t) for t in _TRUSTED) + r")(?![a-z0-9])"
+)
+
+
+def _is_trusted(source: str) -> bool:
+    return _TRUSTED_RE.search((source or "").lower()) is not None
 
 
 @dataclass
@@ -67,7 +78,7 @@ class VerifierAgent:
         flags: list[str] = []
         clickbait = any(t in text for t in _CLICKBAIT)
         speculative = sum(1 for t in _SPECULATION if t in text)
-        trusted = any(h in news.source.lower() for h in _TRUSTED)
+        trusted = _is_trusted(news.source)
         # Concrete reporting tends to carry specifics (numbers, places, dates).
         has_specifics = bool(re.search(r"\d", text))
 

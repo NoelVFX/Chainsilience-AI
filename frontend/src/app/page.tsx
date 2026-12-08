@@ -120,7 +120,7 @@ const PLANS = [
     tagline: "For organisations with scale and compliance needs.",
     features: [
       "SSO and role-based access",
-      "Dedicated Nemotron throughput",
+      "Dedicated AI model capacity",
       "Custom data integrations",
       "SLA and dedicated support",
       "On-prem / VPC deployment",

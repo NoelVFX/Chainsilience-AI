@@ -254,6 +254,39 @@ class RiskRepository:
             select(Risk.id).where(Risk.company_id == company_id, Risk.title == title)
         ).first() is not None
 
+    def recent_duplicate(
+        self,
+        company_id: int,
+        supplier: str,
+        event_type: str,
+        country: str,
+        window_days: int = 7,
+        exclude_event_id: int | None = None,
+    ) -> bool:
+        """True if the same kind of event at the same supplier and place was
+        already surfaced within ``window_days``.
+
+        Identity is (supplier, event type, country), not the display title, and
+        it expires: a 2027 Taiwan quake is a new risk even if a 2026 one exists.
+        """
+        from datetime import timedelta, timezone
+
+        since = datetime.now(timezone.utc) - timedelta(days=window_days)
+        query = (
+            select(Risk.id)
+            .join(Event, Event.id == Risk.event_id)
+            .where(
+                Risk.company_id == company_id,
+                Risk.supplier == supplier,
+                Event.type == event_type,
+                Event.country == (country or ""),
+                Risk.created_at >= since,
+            )
+        )
+        if exclude_event_id is not None:
+            query = query.where(Event.id != exclude_event_id)
+        return self.session.exec(query).first() is not None
+
     def get(self, risk_id: int) -> Risk | None:
         return self.session.get(Risk, risk_id)
 

@@ -13,8 +13,8 @@ from __future__ import annotations
 import re
 
 # Canonical country -> lowercase surface forms (demonym, capital / major cities,
-# safe variants). Matched case-insensitively. Ordered roughly by supply-chain
-# relevance; resolve_country returns the first match.
+# safe variants). Matched case-insensitively. Order carries no meaning:
+# resolve_country weighs where and how each country is mentioned.
 _ALIASES: dict[str, tuple[str, ...]] = {
     "Taiwan": ("taiwanese", "taipei", "kaohsiung", "hsinchu"),
     "China": ("chinese", "beijing", "shanghai", "shenzhen", "guangdong", "prc"),
@@ -50,6 +50,32 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "Egypt": ("egyptian", "cairo", "suez"),
     "Saudi Arabia": ("saudi", "riyadh"),
     "UAE": ("emirati", "dubai", "abu dhabi", "united arab emirates"),
+    "Chile": ("chilean", "santiago", "antofagasta", "valparaiso", "atacama"),
+    "Peru": ("peruvian", "lima", "callao"),
+    "Argentina": ("argentine", "argentinian", "buenos aires"),
+    "Colombia": ("colombian", "bogota", "medellin"),
+    "Panama": ("panamanian", "panama canal"),
+    "Pakistan": ("pakistani", "karachi", "lahore", "islamabad"),
+    "Sri Lanka": ("sri lankan", "colombo"),
+    "Myanmar": ("burmese", "yangon"),
+    "Cambodia": ("cambodian", "phnom penh"),
+    "Hong Kong": ("hongkonger",),
+    "Kazakhstan": ("kazakh", "astana", "almaty"),
+    "Nigeria": ("nigerian", "lagos", "abuja"),
+    "South Africa": ("south african", "johannesburg", "durban", "cape town"),
+    "Morocco": ("moroccan", "casablanca", "tangier"),
+    "DR Congo": ("congolese", "kinshasa", "democratic republic of the congo", "drc"),
+    "Belgium": ("belgian", "brussels", "antwerp"),
+    "Switzerland": ("swiss", "zurich", "geneva"),
+    "Sweden": ("swedish", "stockholm", "gothenburg"),
+    "Czech Republic": ("czech", "czechia", "prague"),
+    "Hungary": ("hungarian", "budapest"),
+    "Ireland": ("irish", "dublin"),
+    "Austria": ("austrian", "vienna"),
+    "Norway": ("norwegian", "oslo"),
+    "Finland": ("finnish", "helsinki"),
+    "New Zealand": ("new zealander", "auckland", "wellington"),
+    "Qatar": ("qatari", "doha"),
 }
 
 # Normalise the common spellings a user might type (or a feed might use) to our
@@ -68,11 +94,55 @@ _CANON = {
     "south korea": "Korea",
     "republic of korea": "Korea",
     "united arab emirates": "UAE",
+    "republic of china": "Taiwan",
+    "roc": "Taiwan",
+    "people's republic of china": "China",
+    "peoples republic of china": "China",
+    "mainland china": "China",
+    "korea, republic of": "Korea",
+    "the netherlands": "Netherlands",
+    "holland": "Netherlands",
+    "czechia": "Czech Republic",
+    "türkiye": "Turkey",
+    "turkiye": "Turkey",
+    "viet nam": "Vietnam",
+    "democratic republic of the congo": "DR Congo",
+    "drc": "DR Congo",
 }
+
+_KNOWN = {c.lower(): c for c in _ALIASES}
 
 
 def canonical(country: str) -> str:
-    return _CANON.get((country or "").strip().lower(), country)
+    """One spelling per country, so the twin, the profile and the news agree.
+
+    Copes with the free-text forms an AI extractor returns ("Toronto, Canada",
+    "People's Republic of China", "Taiwan (ROC)", "Republic of Chile"). Unknown
+    strings come back unchanged, never guessed.
+    """
+    raw = (country or "").strip()
+    low = raw.lower()
+    if low in _CANON:
+        return _CANON[low]
+    if low in _KNOWN:
+        return _KNOWN[low]
+    # Drop parentheticals and leading formal prefixes, then try again.
+    simple = re.sub(r"\(.*?\)", "", low).strip(" ,.")
+    simple = re.sub(r"^(the )?(republic of|kingdom of|state of|federal republic of) ", "", simple)
+    if simple in _CANON:
+        return _CANON[simple]
+    if simple in _KNOWN:
+        return _KNOWN[simple]
+    # "Toronto, Canada" / "Hsinchu, Taiwan": the country is usually last.
+    if "," in simple:
+        tail = simple.rsplit(",", 1)[1].strip()
+        if tail in _CANON or tail in _KNOWN:
+            return _CANON.get(tail) or _KNOWN[tail]
+    if raw and len(raw) > 3:
+        found = resolve_country(raw)
+        if found:
+            return found
+    return raw
 
 
 def surface_forms(country: str) -> list[str]:
@@ -99,9 +169,52 @@ def mentions(country: str, text: str) -> bool:
     return False
 
 
+def _demonyms(country: str) -> set[str]:
+    """Adjective forms ("Japanese") — these often describe buyers, not places."""
+    forms = _ALIASES.get(country, ())
+    return {forms[0]} if forms else set()
+
+
 def resolve_country(text: str) -> str:
-    """The first country named in the text (by name / demonym / city), canonical."""
+    """Where the event in ``text`` happened, as a canonical country, or "".
+
+    News names several countries at once ("US tariffs hit Canadian lumber mills
+    in Toronto"), so each candidate is weighed rather than taking whichever
+    comes first in a fixed list:
+
+      * a city / port / named site      +3  (the physical location)
+      * "in / at / near <place>"        +2  (the event's locus)
+      * the country's name              +2
+      * a demonym ("Japanese buyers")   +1  (often the affected party)
+      * the headline (first line)       +1
+
+    Ties go to the earliest mention.
+    """
+    text = text or ""
+    lower = text.lower()
+    headline_len = len(lower.split("\n", 1)[0])
+    best: tuple[int, int, str] | None = None  # (-score, first_pos, country)
     for country in _ALIASES:
-        if mentions(country, text):
-            return country
-    return ""
+        score, first = 0, len(lower) + 1
+        demonyms = _demonyms(country)
+        for form in surface_forms(country):
+            for m in re.finditer(r"\b" + re.escape(form) + r"\b", lower):
+                first = min(first, m.start())
+                if form == country.lower():
+                    score += 2
+                elif form in demonyms:
+                    score += 1
+                else:
+                    score += 3
+                before = lower[max(0, m.start() - 12):m.start()]
+                if re.search(r"\b(in|at|near|off|across)\s+(the\s+)?$", before):
+                    score += 2
+                if m.start() < headline_len:
+                    score += 1
+        if country == "USA":
+            for m in re.finditer(r"(?<![A-Za-z])US(?![A-Za-z])", text):
+                first = min(first, m.start())
+                score += 2 + (1 if m.start() < headline_len else 0)
+        if score and (best is None or (-score, first) < best[:2]):
+            best = (-score, first, country)
+    return best[2] if best else ""

@@ -22,10 +22,32 @@ class TwinGraph:
     in_edges: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
 
     def neighbors(self, key: str) -> list[str]:
-        return [e.target_key for e in self.out_edges.get(key, [])]
+        """Nodes a disruption at ``key`` spreads to next.
+
+        Follows the direction impact travels, not the stored edge direction:
+        REQUIRES (product → component) and PRODUCES (factory → product) are
+        walked in reverse, so a supplier outage reaches the component, then
+        the products that need it, then the factory and its customers.
+        """
+        out = [
+            e.target_key for e in self.out_edges.get(key, [])
+            if not _impact_step(e.type.value)[0]
+        ]
+        back = [
+            e.source_key for e in self.in_edges.get(key, [])
+            if _impact_step(e.type.value)[0]
+        ]
+        return out + back
+
+    def supplied_by(self, supplier_key: str) -> list[str]:
+        """Keys of the nodes this supplier directly SUPPLIES."""
+        return [
+            e.target_key for e in self.out_edges.get(supplier_key, [])
+            if e.type.value == "supplies"
+        ]
 
     def cascade(self, start_key: str, max_depth: int = 6) -> list[str]:
-        """Breadth-first cascade of node keys reachable from ``start_key``."""
+        """Breadth-first cascade of node keys a disruption at ``start_key`` reaches."""
         if start_key not in self.nodes:
             return []
         seen: set[str] = {start_key}

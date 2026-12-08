@@ -26,6 +26,13 @@ _FACTOR_WEIGHTS = {
 }
 
 
+def _num(value) -> float | None:
+    try:
+        return float(value) if value is not None and value != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class ScoreResult:
     score: int
@@ -35,24 +42,33 @@ class ScoreResult:
 
 
 class RiskScoringService:
-    def score(self, event: Event, supplier: Node, coverage_days: int = 21) -> ScoreResult:
-        dep = float(supplier.attributes.get("dependency_share", 0.4))
-        alt = int(supplier.attributes.get("alt_suppliers", 1))
+    def score(self, event: Event, supplier: Node, coverage_days: int | None = None) -> ScoreResult:
+        from app.core.geography import canonical
 
+        attrs = supplier.attributes or {}
+        dep = _num(attrs.get("dependency_share"))
+        alt = _num(attrs.get("alt_suppliers"))
+
+        # A factor the company hasn't given us data for sits at a neutral 50
+        # instead of a guess; confidence drops for every one that's missing.
+        missing = sum(v is None for v in (dep, alt, coverage_days))
         factors = {
             "Event Severity": _SEVERITY_WEIGHT[event.severity],
-            "Supplier Dependency": round(dep * 100),
+            "Supplier Dependency": round(dep * 100) if dep is not None else 50,
             # Less coverage => higher risk contribution.
-            "Inventory Coverage": max(0, 100 - min(coverage_days, 60) * 100 // 60),
+            "Inventory Coverage": (
+                max(0, 100 - min(coverage_days, 60) * 100 // 60)
+                if coverage_days is not None else 50
+            ),
             # More alternates => lower risk contribution.
-            "Alternative Suppliers": max(10, 100 - alt * 30),
-            "Geographic Exposure": 76 if event.country in {"Taiwan", "China"} else 50,
+            "Alternative Suppliers": max(10, 100 - int(alt) * 30) if alt is not None else 50,
+            "Geographic Exposure": 76 if canonical(event.country or "") in {"Taiwan", "China"} else 50,
         }
 
         composite = sum(factors[k] * w for k, w in _FACTOR_WEIGHTS.items())
         score = int(round(composite))
         severity = self._band(score)
-        confidence = round(min(0.95, 0.55 + event.confidence * 0.4), 2)
+        confidence = round(max(0.3, min(0.95, 0.55 + event.confidence * 0.4) - 0.1 * missing), 2)
 
         factor_list = [{"label": k, "value": int(v)} for k, v in factors.items()]
         return ScoreResult(score=score, severity=severity, confidence=confidence, factors=factor_list)

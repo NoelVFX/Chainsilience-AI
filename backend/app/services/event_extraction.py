@@ -45,12 +45,58 @@ def _matches(word: str, lowered: str) -> bool:
     return re.search(r"\b" + re.escape(word) + r"(?:s|es|d|ed|ing)?\b", lowered) is not None
 
 
+_ORDER = [Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL]
+
+# Language that says the event was small or is already over.
+_MINOR = (
+    "minor", "small", "slight", "tremor", "no damage", "no major damage",
+    "no injuries", "no casualties", "no impact", "unaffected", "resumes",
+    "resumed", "reopens", "reopened", "back to normal", "contained", "brief",
+)
+# Language that says the event was large or is stopping production.
+_MAJOR = (
+    "devastat", "massive", "major", "catastroph", "destroy", "halts", "halted",
+    "shut down", "shuts", "force majeure", "evacuat", "collapse", "weeks",
+)
+
+
+def _shift(severity: Severity, steps: int) -> Severity:
+    i = _ORDER.index(severity) + steps
+    return _ORDER[max(0, min(len(_ORDER) - 1, i))]
+
+
+def _grade(text: str, etype: str, base: Severity) -> Severity:
+    """Grade severity from the story, not just its category.
+
+    A quake's magnitude sets the band (a 3.1 tremor is not a 7.6 quake), and
+    wording that the event was minor or already over lowers it one step, while
+    wording that production stopped raises it one step.
+    """
+    lowered = text.lower()
+    severity = base
+    if etype == "earthquake":
+        m = re.search(r"(?:magnitude|m)\s*-?\s*(\d(?:\.\d)?)|(\d(?:\.\d)?)\s*(?:-|\s)?magnitude", lowered)
+        if m:
+            mag = float(m.group(1) or m.group(2))
+            severity = (
+                Severity.LOW if mag < 5.0 else Severity.MEDIUM if mag < 6.0
+                else Severity.HIGH if mag < 7.0 else Severity.CRITICAL
+            )
+    minor = any(w in lowered for w in _MINOR)
+    major = any(w in lowered for w in _MAJOR)
+    if minor and not major:
+        severity = _shift(severity, -1)
+    elif major and not minor and severity != Severity.CRITICAL:
+        severity = _shift(severity, +1)
+    return severity
+
+
 def _classify(text: str) -> tuple[str, Severity]:
     lowered = text.lower()
     for needles, etype, sev in _KEYWORDS:
         if any(_matches(n, lowered) for n in needles):
-            return etype, sev
-    return "disruption", Severity.MEDIUM
+            return etype, _grade(text, etype, sev)
+    return "disruption", _grade(text, "disruption", Severity.MEDIUM)
 
 
 def _detect_country(text: str) -> str:
@@ -73,8 +119,12 @@ class EventExtractionService:
         # Upgrade with the LLM when configured; merge over the rule-based base.
         llm = ai_client.extract_event(news.title, news.body)
         if llm:
+            from app.core.geography import canonical
+
             etype = llm.get("type", etype)
-            country = llm.get("country") or country
+            # Models answer "Toronto, Canada" or "Taiwan (ROC)"; store one spelling
+            # so it lines up with the supplier's country in the twin.
+            country = canonical(str(llm.get("country") or "")) or country
             try:
                 severity = Severity(str(llm.get("severity", severity.value)).lower())
             except ValueError:

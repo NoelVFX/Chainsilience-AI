@@ -4,7 +4,8 @@ Given a risk, simulate candidate mitigation strategies tailored to:
 - the specific disruption type (earthquake, port congestion, cyberattack, etc.)
 - the supplier's attributes (alt suppliers, dependency, location)
 - the company's digital twin (coverage days, product revenue, factory capacity)
-- retrieved knowledge from the RAG corpus (best practices, case studies, playbooks)
+- the company's own records retrieved from its RAG index (twin, earlier risks,
+  mitigation history) — there is no external case-study corpus
 
 Falls back to deterministic templates when no LLM or no RAG corpus.
 """
@@ -121,10 +122,53 @@ def _parse_money(text: str | int | float) -> float:
 
 
 def _parse_pct(text: str | int | float) -> float:
+    """A 0-0.95 fraction from whatever form the model used.
+
+    Models return 0.64, 64, "64%" or "0.64" interchangeably; anything above 1
+    is read as a percentage. The result is clamped: no mitigation removes all
+    risk, and a negative reduction is not a mitigation.
+    """
+    if isinstance(text, bool):
+        return 0.0
     if isinstance(text, (int, float)):
-        return float(text)
-    m = re.search(r"(\d+(?:\.\d+)?)", text or "")
-    return (float(m.group(1)) / 100.0) if m else 0.0
+        value = float(text)
+        is_percent = value > 1
+    else:
+        m = re.search(r"(\d+(?:\.\d+)?)", text or "")
+        if not m:
+            return 0.0
+        value = float(m.group(1))
+        is_percent = "%" in (text or "") or value > 1
+    if is_percent:
+        value /= 100.0
+    return max(0.0, min(0.95, value))
+
+
+def _parse_weeks(value: Any, default: int = 4) -> int:
+    try:
+        weeks = int(round(float(re.search(r"\d+(?:\.\d+)?", str(value)).group(0))))
+    except (AttributeError, TypeError, ValueError):
+        return default
+    return max(1, min(52, weeks))
+
+
+_EVENT_TYPES = (
+    "earthquake", "factory_fire", "conflict", "cyberattack", "strike",
+    "port_congestion", "export_restriction", "commodity_price", "weather",
+    "fuel_price",
+)
+
+
+def _alt_from_factor(value: Any) -> int | None:
+    """Invert the "Alternative Suppliers" risk factor back to a count.
+
+    The factor is a 0-100 RISK contribution, ``max(10, 100 - 30 * alts)``, so
+    higher means FEWER alternates. 100 -> 0, 70 -> 1, 40 -> 2, 10 -> 3+.
+    """
+    try:
+        return max(0, round((100 - float(value)) / 30))
+    except (TypeError, ValueError):
+        return None
 
 
 class ScenarioService:
@@ -174,43 +218,65 @@ class ScenarioService:
     ) -> dict[str, Any]:
         """Build rich context dictionary for RAG query and AI prompt."""
         event_type = self._infer_event_type(risk)
-        event_country = self._infer_event_country(risk)
 
-        # Supplier attributes from factors/impact
-        supplier_attrs = {}
+        # Supplier facts come from the company's own Digital Twin first. The
+        # risk factors are 0-100 RISK contributions, not the facts themselves,
+        # so they are only a fallback and must be inverted (see _alt_from_factor).
+        twin_attrs: dict = {}
+        coverage_hint: float | None = None
+        supplier_country = ""
+        if twin_nodes:
+            twin_attrs, coverage_hint = self.monte_carlo.twin_context(
+                twin_nodes, twin_edges or [], risk.supplier
+            )
+            supplier_country = next(
+                (n.country for n in twin_nodes
+                 if n.type.value == "supplier"
+                 and n.name.lower() == (risk.supplier or "").lower()),
+                "",
+            ) or ""
+        event_country = self._infer_event_country(risk, supplier_country)
+
+        supplier_attrs: dict = {}
+        if twin_attrs.get("alt_suppliers") is not None:
+            supplier_attrs["alt_suppliers"] = int(float(twin_attrs["alt_suppliers"]))
+        if twin_attrs.get("dependency_share") is not None:
+            supplier_attrs["dependency_share"] = float(twin_attrs["dependency_share"])
         for f in risk.factors or []:
             label = f.get("label", "")
-            val = f.get("value", 0)
-            if "Alternative" in label and "Supplier" in label:
-                supplier_attrs["alt_suppliers"] = int(val)
-            if "Dependency" in label:
-                supplier_attrs["dependency_share"] = val / 100.0
+            if label == "Alternative Suppliers" and "alt_suppliers" not in supplier_attrs:
+                alt = _alt_from_factor(f.get("value"))
+                if alt is not None:
+                    supplier_attrs["alt_suppliers"] = alt
+            if label == "Supplier Dependency" and "dependency_share" not in supplier_attrs:
+                try:
+                    supplier_attrs["dependency_share"] = float(f.get("value")) / 100.0
+                except (TypeError, ValueError):
+                    pass
 
-        # Inventory coverage from impact tiles
-        coverage_days = 21
-        for t in risk.impact or []:
-            if "Inventory Coverage" in t.get("label", ""):
-                m = re.search(r"(\d+(?:\.\d+)?)", t.get("value", ""))
-                if m:
-                    coverage_days = float(m.group(1))
-                break
+        # Inventory coverage: the twin's tightest supplied component, else the tile.
+        coverage_days: float | None = coverage_hint
+        if coverage_days is None:
+            for t in risk.impact or []:
+                if t.get("label") == "Inventory Coverage":
+                    m = re.search(r"(\d+(?:\.\d+)?)", str(t.get("value", "")))
+                    if m:
+                        coverage_days = float(m.group(1))
+                    break
 
-        # Revenue at risk
-        revenue_at_risk = risk.revenue_at_risk or _REFERENCE_LOSS
+        # Revenue at risk: None when the company hasn't given product revenue.
+        revenue_at_risk = risk.revenue_at_risk or None
 
-        # Monte Carlo stoppage probability
-        stoppage_prob = 0.0
-        if twin_nodes and twin_edges:
+        # Monte Carlo stoppage probability (None if it could not be computed).
+        stoppage_prob: float | None = None
+        if twin_nodes:
             try:
-                supplier_attrs_twin, coverage_hint = self.monte_carlo.twin_context(
-                    twin_nodes, twin_edges, risk.supplier
-                )
                 mc_inputs = self.monte_carlo.inputs_from_risk(
-                    risk, supplier_attrs_twin, coverage_hint, event_type
+                    risk, twin_attrs, coverage_hint, event_type
                 )
                 stoppage_prob = self.monte_carlo.stoppage_probability(mc_inputs)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001 — never block scenarios on the simulation
+                logger.warning("Monte Carlo failed for risk %s.", risk.id, exc_info=True)
 
         return {
             "risk_id": risk.id,
@@ -231,6 +297,13 @@ class ScenarioService:
 
     def _infer_event_type(self, risk: Risk) -> str:
         """Infer event type from risk data."""
+        # The chain's first entry and the title are written by the pipeline as
+        # "<Country> <Event Type>", e.g. "Taiwan Port Congestion".
+        for text in ((risk.chain or [""])[0], risk.title or ""):
+            key = text.lower().replace(" ", "_")
+            for etype in _EVENT_TYPES:
+                if etype in key:
+                    return etype
         # Check impact tiles
         for t in risk.impact or []:
             label = t.get("label", "").lower()
@@ -272,19 +345,17 @@ class ScenarioService:
 
         return "disruption"
 
-    def _infer_event_country(self, risk: Risk) -> str:
-        """Infer event country from risk data."""
-        # Check chain for country names
-        chain_text = " ".join(risk.chain or [])
-        countries = ["Taiwan", "China", "Japan", "USA", "United States", "Vietnam", "Malaysia",
-                     "Netherlands", "Germany", "Egypt", "Philippines", "Korea", "South Korea",
-                     "India", "Poland", "France", "Italy", "Spain", "Mexico", "Brazil", "Canada",
-                     "United Kingdom", "UK", "Indonesia", "Thailand", "Turkey", "Singapore",
-                     "Australia", "Bangladesh", "Ukraine", "Russia", "Saudi Arabia", "UAE"]
-        for c in countries:
-            if c.lower() in chain_text.lower():
-                return c
-        return risk.supplier.split()[-1] if risk.supplier else ""
+    def _infer_event_country(self, risk: Risk, supplier_country: str = "") -> str:
+        """Where the event happened: the chain's trigger, then the headline,
+        then the supplier's country from the twin. Never a guess from the
+        supplier's NAME ("Bosch Sensortec" is not a country)."""
+        from app.core.geography import resolve_country
+
+        for text in ((risk.chain or [""])[0], risk.headline or "", risk.title or ""):
+            found = resolve_country(text)
+            if found:
+                return found
+        return supplier_country or "Unknown"
 
     def _generate_with_ai(self, context: dict[str, Any], company_id: int) -> list[dict] | None:
         """Use company-scoped RAG + LLM to generate tailored mitigation strategies."""
@@ -342,19 +413,29 @@ class ScenarioService:
                 )
 
             # Validate and format
+            # Validate and format. Every number is parsed defensively and
+            # clamped; a scenario missing its core fields is dropped rather
+            # than filled with a made-up default.
             formatted = []
+            seen_ids: set[str] = set()
             for i, s in enumerate(scenarios):
+                if not isinstance(s, dict) or not s.get("name") or "risk_reduction" not in s:
+                    continue
+                sid = str(s.get("id") or f"ai_{i}")
+                if sid in seen_ids:
+                    sid = f"{sid}_{i}"
+                seen_ids.add(sid)
                 formatted.append({
-                    "id": s.get("id", f"ai_{i}"),
-                    "name": s.get("name", f"AI Strategy {i+1}"),
-                    "risk_reduction": _pct(_parse_pct(s.get("risk_reduction", "50%"))),
-                    "cost": _money(_parse_money(s.get("cost", "$100K"))),
-                    "recovery": f"{int(s.get('recovery_weeks', 4))} weeks",
-                    "financial": _money(_parse_money(s.get("financial_impact", "-$500K"))),
-                    "rationale": s.get("rationale", ""),
+                    "id": sid,
+                    "name": str(s["name"])[:120],
+                    "risk_reduction": _pct(_parse_pct(s.get("risk_reduction"))),
+                    "cost": _money(abs(_parse_money(s.get("cost", 0)))),
+                    "recovery": f"{_parse_weeks(s.get('recovery_weeks'))} weeks",
+                    "financial": _money(_parse_money(s.get("financial_impact", 0))),
+                    "rationale": str(s.get("rationale", ""))[:600],
                     "source": "ai_rag",
                 })
-            return formatted
+            return formatted or None
         except Exception as e:
             logger.exception("AI scenario generation failed: %s", e)
             return None
@@ -366,7 +447,7 @@ class ScenarioService:
             f"supplier {context['supplier']}",
             "risk reduction strategies",
         ]
-        if context["coverage_days"] < 21:
+        if context["coverage_days"] is not None and context["coverage_days"] < 21:
             parts.append("low inventory coverage")
         if context.get("supplier_attrs", {}).get("alt_suppliers", 0) == 0:
             parts.append("single source supplier no alternatives")
@@ -375,26 +456,35 @@ class ScenarioService:
 
     def _build_ai_prompt(self, context: dict[str, Any], rag_context: str) -> str:
         """Build the prompt for AI scenario generation."""
+        attrs = context["supplier_attrs"]
+        unknown = "not on file"
         revenue = context["revenue_at_risk"]
+        dep = attrs.get("dependency_share")
+        alt = attrs.get("alt_suppliers")
+        cov = context["coverage_days"]
+        stop = context["stoppage_probability"]
 
         return f"""Generate 3-4 tailored supply-chain mitigation scenarios for this specific risk.
+Facts marked "{unknown}" are unknown: do not assume values for them, and say so
+in the rationale where it matters.
 
 RISK CONTEXT:
 - Event Type: {context['event_type'].replace('_', ' ').title()}
 - Country/Region: {context['event_country']}
 - Supplier: {context['supplier']}
-- Supplier Dependency: {context['supplier_attrs'].get('dependency_share', 0):.0%}
-- Alternative Suppliers: {context['supplier_attrs'].get('alt_suppliers', 0)}
-- Inventory Coverage: {context['coverage_days']} days
-- Revenue at Risk: ${revenue:,.0f}
+- Supplier Dependency: {f"{dep:.0%}" if dep is not None else unknown}
+- Qualified Alternative Suppliers: {alt if alt is not None else unknown}
+- Inventory Coverage: {f"{cov:.0f} days" if cov is not None else unknown}
+- Revenue at Risk: {f"${revenue:,.0f}" if revenue else unknown}
 - Risk Score: {context['risk_score']}/100 ({context['risk_severity']})
-- Production Stoppage Probability: {context['stoppage_probability']:.0%}
-- Impact Tiles: {json.dumps(context['impact_tiles'])}
-- Risk Factors: {json.dumps(context['factors'])}
+- Production Stoppage Probability: {f"{stop:.0%}" if stop is not None else unknown}
+- Risk Factors (0-100 risk contributions, higher = riskier): {json.dumps(context['factors'])}
 - Cascade Chain: {json.dumps(context['chain'])}
 
-RELEVANT KNOWLEDGE (from case studies, best practices, playbooks):
-{rag_context}
+THIS COMPANY'S OWN RECORDS (its digital twin, earlier risks and mitigation
+history; retrieved by similarity, may be partial). These are not external case
+studies or industry playbooks:
+{rag_context or "(none retrieved)"}
 
 TASK:
 Generate mitigation scenarios tailored to THIS SPECIFIC disruption type and supplier context.
@@ -418,25 +508,38 @@ RESPOND WITH JSON ONLY:
 
 Guidelines:
 - Strategies must be specific to {context['event_type']} disruptions
-- Cost should scale with revenue_at_risk (reference $2.4M)
+- Cost should scale with the revenue at risk; if it is unknown, keep costs modest and say they are indicative
+- risk_reduction is a fraction between 0 and 0.95 (0.40 means 40%)
 - Risk reduction must reflect real feasibility given alternatives/coverage
 - Include rationale referencing the specific context
-- No generic "Switch Supplier" if 0 alternatives exist
+- No "Switch Supplier" scenario if there are 0 qualified alternative suppliers; propose qualifying a new one instead, with a realistic lead time
 """
 
     def _generate_deterministic(self, context: dict[str, Any]) -> list[dict]:
         """Deterministic fallback: templates adjusted by event type + context."""
         event_type = context["event_type"]
         mods = _EVENT_STRATEGY_MODS.get(event_type, {})
-        scale = context["revenue_at_risk"] / _REFERENCE_LOSS
+        # Unknown revenue: show costs at the reference scale and say so.
+        revenue_known = bool(context["revenue_at_risk"])
+        scale = (context["revenue_at_risk"] / _REFERENCE_LOSS) if revenue_known else 1.0
 
-        # Adjust for inventory coverage
+        # Adjust for inventory coverage (neutral when not on file).
         coverage = context["coverage_days"]
-        coverage_factor = max(0.5, min(2.0, 21.0 / max(1.0, coverage)))
+        coverage_factor = (
+            max(0.5, min(2.0, 21.0 / max(1.0, coverage))) if coverage is not None else 1.0
+        )
 
-        # Adjust for alternatives
-        alt_suppliers = context["supplier_attrs"].get("alt_suppliers", 0)
+        # Adjust for alternatives (unknown is treated cautiously, like 0).
+        alt_known = context["supplier_attrs"].get("alt_suppliers")
+        alt_suppliers = alt_known if alt_known is not None else 0
         alt_factor = 1.0 - min(0.3, alt_suppliers * 0.1)
+        caveats = []
+        if not revenue_known:
+            caveats.append("costs at a reference scale because product revenue is not on file")
+        if coverage is None:
+            caveats.append("inventory coverage not on file")
+        if alt_known is None:
+            caveats.append("alternate suppliers not on file")
 
         out = []
         for t in _TEMPLATES:
@@ -478,7 +581,13 @@ Guidelines:
                 "cost": _money(cost),
                 "recovery": f"{recovery} weeks",
                 "financial": _money(financial),
-                "rationale": f"Deterministic estimate for {event_type} with {coverage:.0f}d coverage, {alt_suppliers} alt suppliers",
+                "rationale": (
+                    f"Rule-based estimate for a {event_type.replace('_', ' ')}"
+                    + (f", {coverage:.0f} days of coverage" if coverage is not None else "")
+                    + (f", {alt_known} alternate supplier(s)" if alt_known is not None else "")
+                    + (f" ({'; '.join(caveats)})" if caveats else "")
+                    + "."
+                ),
                 "source": "deterministic",
             })
 
