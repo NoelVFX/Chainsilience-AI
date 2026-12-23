@@ -169,6 +169,15 @@ class MitigationOptionTests(_Offline):
         self.assertIn("can't replace output", opts["air"]["rationale"])
         self.assertTrue(MitigationScorer.comparable(list(opts.values())))
 
+    def test_late_options_say_why_they_do_not_help(self) -> None:
+        nodes = _nodes()
+        by_key = {n.key: n for n in nodes}
+        by_key["cmp_mcu"].attributes.update(daily_usage=2000, unit_cost=4.5, restock_lead_days=40)
+        risk = self._risk(6_600_000, duration=30)
+        stock = {o["id"]: o for o in ScenarioService().generate(risk, nodes, _edges())}["inventory"]
+        self.assertEqual(stock["risk_reduction"], "0%")
+        self.assertIn("after the 30-day disruption ends", stock["rationale"])
+
     def test_air_freight_is_priced_for_logistics_disruptions(self) -> None:
         air = self._priced("Taiwan Port Congestion")["air"]
         # 18 uncovered days x $3,000/day, flown in by day 3.

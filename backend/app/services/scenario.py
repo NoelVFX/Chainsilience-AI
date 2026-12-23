@@ -499,6 +499,12 @@ Rules:
                 out["financial"] = _money(-(revenue * stop / 30.0 + cost))
             return out
 
+        def too_late(lead: float | None) -> str:
+            if lead is None or duration is None or lead < duration:
+                return ""
+            return (f" It takes {lead:.0f} days, which is after the {duration:.0f}-day "
+                    "disruption ends, so it doesn't shorten the stoppage.")
+
         def needs(*pairs: tuple[str, Any]) -> str:
             missing = [label for label, value in pairs if value is None]
             return ("Not on file: " + ", ".join(missing) + ".") if missing else ""
@@ -540,7 +546,8 @@ Rules:
             switch_why = (f"{alt:.0f} qualified alternate supplier(s) on file"
                           + (f"; they deliver in {lead:.0f} days" if lead is not None else "")
                           + (f" at a one-off cost of {_money(cost)}" if cost is not None else "")
-                          + ". " + needs(("switch_lead_days", lead), ("switch_cost", cost)))
+                          + "." + too_late(lead) + " "
+                          + needs(("switch_lead_days", lead), ("switch_cost", cost)))
 
         # --- Increase Safety Stock (extra stock from another source) -----------
         def all_of(field: str) -> list[float] | None:
@@ -566,6 +573,7 @@ Rules:
             )
         else:
             stock_why = "The gap can't be sized without the disruption length and inventory coverage. "
+        stock_why += too_late(max(restock) if restock else None).strip() + " "
         stock_why += needs(("daily_usage", usage), ("unit_cost", unit),
                            ("restock_lead_days", restock))
 
@@ -584,7 +592,8 @@ Rules:
             air_why = (f"Bypasses the {event} by flying the components in"
                        + (f", costing {_money(air_cost)} for the days your stock doesn't cover"
                           if air_cost is not None else "")
-                       + ". " + needs(("air_freight_cost_per_day", air_cost_day),
+                       + "." + too_late(max(air_lead) if air_lead else None) + " "
+                       + needs(("air_freight_cost_per_day", air_cost_day),
                                       ("air_freight_lead_days", air_lead)))
 
         def option(oid, name, why, figs):
