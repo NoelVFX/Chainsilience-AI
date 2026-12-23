@@ -46,6 +46,19 @@ def _extract_json(text: str) -> Any | None:
     return None
 
 
+_REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+
+
+def _is_reasoning_model(model: str) -> bool:
+    """True for OpenAI reasoning models (GPT-5.x, GPT-6, o-series)."""
+    return model.lower().rsplit("/", 1)[-1].startswith(_REASONING_PREFIXES)
+
+
+def _is_bad_request(exc: Exception) -> bool:
+    """True when the API rejected the request itself (HTTP 400)."""
+    return getattr(exc, "status_code", None) == 400
+
+
 class AIClient:
     """Facade over an OpenAI-compatible LLM with graceful offline fallbacks."""
 
@@ -100,34 +113,55 @@ class AIClient:
         return self._client is not None
 
     # -- low-level ------------------------------------------------------------
+    def _request_kwargs(self, system: str, user: str, *, json_mode: bool, temperature: float) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        if self.provider == "openai" and _is_reasoning_model(self.model):
+            # Reasoning models reject max_tokens and custom temperature.
+            kwargs["max_completion_tokens"] = settings.ai_max_tokens
+            if settings.openai_reasoning_effort:
+                kwargs["reasoning_effort"] = settings.openai_reasoning_effort
+        else:
+            kwargs["temperature"] = temperature
+            kwargs["max_tokens"] = settings.ai_max_tokens
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        return kwargs
+
     def _chat(self, system: str, user: str, *, json_mode: bool = False, temperature: float = 0.3) -> str | None:
         if self._client is None:
             return None
-        try:  # pragma: no cover
-            kwargs: dict[str, Any] = {
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "temperature": temperature,
-                "max_tokens": settings.ai_max_tokens,
-            }
-            if json_mode:
-                kwargs["response_format"] = {"type": "json_object"}
-            resp = self._client.chat.completions.create(**kwargs)
-            return resp.choices[0].message.content
-        except Exception as exc:  # noqa: BLE001
-            # Some endpoints reject response_format — retry once without it.
-            if json_mode:
-                try:
-                    kwargs.pop("response_format", None)
-                    resp = self._client.chat.completions.create(**kwargs)
-                    return resp.choices[0].message.content
-                except Exception:  # noqa: BLE001
-                    pass
-            logger.warning("AIClient: chat failed (%s); using fallback.", exc)
-            return None
+        kwargs = self._request_kwargs(system, user, json_mode=json_mode, temperature=temperature)
+        # If the endpoint rejects an optional field (400), drop it and try again:
+        # first response_format, then reasoning_effort. Timeouts and other
+        # errors are not retried, so a slow model can't stack up waits.
+        attempts = [kwargs]
+        for optional in ("response_format", "reasoning_effort"):
+            if optional in attempts[-1]:
+                attempts.append({k: v for k, v in attempts[-1].items() if k != optional})
+
+        last_error: Any = None
+        for attempt in attempts:
+            try:
+                resp = self._client.chat.completions.create(**attempt)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if _is_bad_request(exc):
+                    continue
+                break
+            content = resp.choices[0].message.content if resp.choices else None
+            if content and content.strip():
+                return content
+            # An empty reply usually means the token budget went on reasoning.
+            last_error = "empty response"
+            break
+        logger.warning("AIClient: chat failed (%s); using fallback.", last_error)
+        return None
 
     def _extract_json(self, text: str) -> Any | None:
         """Instance wrapper for module-level _extract_json."""

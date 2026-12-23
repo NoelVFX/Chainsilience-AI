@@ -58,7 +58,13 @@ class Settings(BaseSettings):
     # OpenAI (fallback provider if NVIDIA not configured).
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-5.6-luna"
+    # GPT-5.x / GPT-6 / o-series are reasoning models: they take
+    # max_completion_tokens instead of max_tokens, reject custom temperature,
+    # and count hidden reasoning tokens against the output budget. "none" keeps
+    # latency and cost close to a non-reasoning model; raise it (low / medium)
+    # for harder prompts. Ignored for non-reasoning models.
+    openai_reasoning_effort: str = "none"
 
     # Hard per-call timeout (seconds) so a slow/unreachable LLM endpoint can
     # never hang a request — the adapter falls back deterministically instead.
