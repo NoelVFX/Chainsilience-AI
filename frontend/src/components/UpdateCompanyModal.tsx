@@ -4,7 +4,14 @@ import { useEffect, useState } from "react";
 
 import { EarthLoader } from "@/components/EarthLoader";
 import { ApiError } from "@/lib/api";
-import { useCompany, useRebuildCompany } from "@/lib/hooks";
+import { useCompany, useRebuildCompany, useUploadTwinCsv } from "@/lib/hooks";
+import { checkSupplyChainCsv } from "@/lib/supplyChainCsv";
+
+interface UploadSummary {
+  created: number;
+  edges_created: number;
+  problems: string[];
+}
 
 interface Props {
   open: boolean;
@@ -20,16 +27,30 @@ const EMPTY = {
 };
 
 /**
- * "Update company data" — re-run the onboarding profile from inside the app
- * (no email/password, since the account is unchanged). Fields are prefilled
- * with the company's current values; Save rebuilds the Digital Twin and
- * re-creates the Neo4j knowledge graph from the edited profile.
+ * "Update company data" — edit the profile and, optionally, upload an updated
+ * supply-chain CSV (no email/password, since the account is unchanged). Fields
+ * are prefilled with the company's current values. A new CSV replaces the
+ * whole Digital Twin; without one the current supply chain map is kept. Either
+ * way risks are reset and rebuilt from recent news.
  */
 export function UpdateCompanyModal({ open, onClose }: Props) {
   const { data: company, isLoading } = useCompany(open);
   const rebuild = useRebuildCompany();
+  const upload = useUploadTwinCsv();
   const [form, setForm] = useState(EMPTY);
+  const [file, setFile] = useState<File | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [summary, setSummary] = useState<UploadSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Start each opening fresh: no leftover file, result or error.
+  useEffect(() => {
+    if (open) {
+      setFile(null);
+      setSummary(null);
+      setError(null);
+    }
+  }, [open]);
 
   // Seed the form with the company's current profile whenever it loads / reopens.
   useEffect(() => {
@@ -50,11 +71,29 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
 
   async function save() {
     setError(null);
+    if (file) {
+      const problem = await checkSupplyChainCsv(file);
+      if (problem) {
+        setError(problem);
+        return;
+      }
+    }
+    setSaving(true);
     try {
-      await rebuild.mutateAsync(form);
-      onClose();
+      if (!file) {
+        await rebuild.mutateAsync(form);
+        onClose();
+        return;
+      }
+      // Save the profile only; the upload then replaces the twin. If the file
+      // is rejected, the current supply chain map is left as it was.
+      await rebuild.mutateAsync({ ...form, has_csv: true });
+      const res = await upload.mutateAsync(file);
+      setSummary({ created: res.created, edges_created: res.edges_created, problems: res.problems ?? [] });
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "Could not update your company data.");
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -65,7 +104,7 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
       onClick={onClose}
     >
       <div
-        className="w-[560px] max-w-full rounded-panel border border-line bg-surface p-8"
+        className="max-h-[90vh] w-[560px] max-w-full overflow-y-auto rounded-panel border border-line bg-surface p-8"
         style={{ boxShadow: "0 24px 70px rgba(0,0,0,0.5), 0 0 60px rgba(91, 141, 239,0.06)" }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -73,7 +112,7 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
           <div>
             <h2 className="text-[18px] font-extrabold text-text">Update company data</h2>
             <p className="mt-1 text-[13px] text-muted">
-              Edit your profile and supply chain, then rebuild the Digital Twin.
+              Edit your profile, or upload an updated supply chain CSV.
             </p>
           </div>
           <button onClick={onClose} className="text-muted hover:text-text" aria-label="Close">
@@ -81,7 +120,39 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
           </button>
         </div>
 
-        {isLoading || !company ? (
+        {summary ? (
+          <>
+            <div
+              className="mt-6 rounded-control border p-4 text-[13px]"
+              style={{
+                borderColor: "rgba(52,211,153,0.3)",
+                background: "rgba(52,211,153,0.07)",
+                color: "#e7ecf5",
+              }}
+            >
+              <div className="font-semibold">Supply chain updated</div>
+              <div className="mt-1 text-muted">
+                {summary.created} entries and {summary.edges_created} links imported. Risks are
+                being rebuilt from recent news and will appear on the dashboard shortly.
+              </div>
+            </div>
+            {summary.problems.length > 0 && (
+              <div className="mt-4 text-[12.5px] text-muted">
+                <div className="mb-1 font-semibold text-text">
+                  Some links couldn&apos;t be made. Fix these in the CSV and upload it again:
+                </div>
+                <ul className="list-disc space-y-0.5 pl-5">
+                  {summary.problems.map((p) => (
+                    <li key={p}>{p}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <button onClick={onClose} className="btn-primary mt-6 w-full py-3">
+              Done
+            </button>
+          </>
+        ) : isLoading || !company ? (
           <div className="flex h-40 items-center justify-center">
             <EarthLoader px={34} />
           </div>
@@ -137,6 +208,36 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
               placeholder="e.g. Processor X200, Sensor Array M4"
             />
 
+            <div className="mb-1.5 mt-[18px] text-xs font-semibold text-muted">
+              Supply Chain Data
+            </div>
+            <label className="dropzone block cursor-pointer rounded-panel border-[1.5px] border-dashed border-line-strong bg-inset p-4 text-center">
+              <div className="text-[13px] font-semibold text-text">
+                {file ? `Selected: ${file.name}` : "Upload an updated supply chain CSV"}
+              </div>
+              <div className="mt-1 text-xs text-muted">
+                Leave empty to keep your current supply chain map.{" "}
+                <a
+                  href="/templates/supply-chain-template.csv"
+                  download
+                  className="text-accent underline underline-offset-2"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  Download the template
+                </a>
+              </div>
+              <input
+                type="file"
+                accept=".csv"
+                className="hidden"
+                onClick={(e) => (e.currentTarget.value = "")}
+                onChange={(e) => {
+                  setFile(e.target.files?.[0] ?? null);
+                  setError(null);
+                }}
+              />
+            </label>
+
             <div
               className="mt-5 rounded-control border p-3.5 text-[12.5px]"
               style={{
@@ -145,8 +246,10 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
                 color: "#e7ecf5",
               }}
             >
-              Saving rebuilds your Digital Twin and re-creates the knowledge graph
-              from this profile. Existing risks and pending actions will be reset.
+              {file
+                ? "Saving replaces your whole supply chain map with this file. "
+                : "Saving keeps your current supply chain map. "}
+              Existing risks and pending actions are reset and rebuilt from recent news.
             </div>
 
             {error && (
@@ -158,14 +261,14 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
             <div className="mt-6 flex gap-3">
               <button
                 onClick={save}
-                disabled={rebuild.isPending}
+                disabled={saving}
                 className="btn-primary flex min-h-[46px] flex-1 items-center justify-center py-3 disabled:opacity-60"
               >
-                {rebuild.isPending ? <EarthLoader px={24} /> : "Save & rebuild twin"}
+                {saving ? <EarthLoader px={24} /> : file ? "Save & upload supply chain" : "Save changes"}
               </button>
               <button
                 onClick={onClose}
-                disabled={rebuild.isPending}
+                disabled={saving}
                 className="flex-1 rounded-control border py-3 text-sm font-semibold text-text"
                 style={{ borderColor: "rgba(148,163,184,0.25)", background: "rgba(148,163,184,0.06)" }}
               >

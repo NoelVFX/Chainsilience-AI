@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import threading
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from sqlmodel import Session
@@ -22,7 +23,7 @@ from app.repositories import (
 from app.schemas.domain import CompanyResponse, OnboardingRequest
 from app.services.digital_twin import DigitalTwinService
 from app.services.rag_company import get_company_rag
-from app.services.twin_builder import RELATION_COLUMNS, TwinBuilder, data_quality
+from app.services.twin_builder import RELATION_COLUMNS, TwinBuilder, data_quality, is_placeholder
 
 router = APIRouter(prefix="/company", tags=["company"])
 
@@ -99,12 +100,17 @@ def rebuild_company(
     company_id: int = Depends(get_current_company_id),
     session: Session = Depends(get_session),
 ) -> CompanyResponse:
-    """Update the company profile and REBUILD its Digital Twin from scratch.
+    """Update the company profile and refresh its risks.
 
     The "update my company data" action: it saves the edited profile, clears the
-    current twin + risks + actions, rebuilds a fresh twin from the new profile,
-    and re-creates the Neo4j knowledge graph. No synthetic risks are seeded —
-    risks come only from real scraped news.
+    company's risks + actions, and re-creates the Neo4j knowledge graph. No
+    synthetic risks are seeded — risks come only from real scraped news.
+
+    * ``has_csv``: a CSV upload follows and replaces the twin itself, so only
+      the profile is saved here.
+    * A twin built from an uploaded CSV is kept: the profile no longer defines
+      the supply chain, so rebuilding from it would throw the real data away.
+    * A placeholder twin (no CSV yet) is rebuilt from the new profile.
     """
     companies = CompanyRepository(session)
     company = companies.get(company_id)
@@ -118,7 +124,14 @@ def rebuild_company(
     company.primary_products = payload.primary_products
     company = companies.update(company)
 
-    _rebuild_twin(session, company)
+    if payload.has_csv:
+        return CompanyResponse.model_validate(company)
+
+    nodes = TwinRepository(session).nodes(company.id)
+    if any(not is_placeholder(n) for n in nodes):
+        _clear_derived(session, company.id)
+    else:
+        _rebuild_twin(session, company)
     _refresh_data_quality(session, company.id)
     company = companies.get(company.id)
 
@@ -162,16 +175,25 @@ async def upload_twin_csv(
     * ``delivers_to`` on factory rows  — the customers it ships to
 
     Relationships that aren't given are inferred and flagged as such.
-    Uploading real data replaces the placeholder twin built from the profile.
+
+    The file describes the whole supply chain, so it REPLACES the company's
+    twin (placeholder or a previous upload) along with the risks built on it;
+    risks are then regenerated from recent news. The file is checked first: a
+    file the twin can't be built from is rejected and nothing changes.
     """
     raw = (await file.read()).decode("utf-8-sig", errors="ignore")
-    reader = csv.DictReader(io.StringIO(raw))
+    rows, error = _parse_twin_csv(raw)
+    if error:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, error)
+
     twin = TwinRepository(session)
     builder = TwinBuilder(session)
-    removed = builder.remove_placeholders(company_id)
-    if removed:
-        # Risks built on placeholder suppliers would now point at nothing.
-        _clear_derived(session, company_id)
+    previous = twin.nodes(company_id)
+    removed = sum(1 for n in previous if is_placeholder(n))
+    # Risks point at the old suppliers by name; clear them with the old twin.
+    _clear_derived(session, company_id)
+    twin.clear(company_id)
+
     created, skipped = 0, 0
     relationships: list[tuple[str, str, str]] = []
     # Optional numeric attribute columns understood by the risk engine.
@@ -179,14 +201,13 @@ async def upload_twin_csv(
         "dependency_share", "lead_time_days", "reliability", "risk", "alt_suppliers",
         "inventory", "safety_stock", "coverage_days", "monthly_revenue", "margin",
     )
-    for row in reader:
-        row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+    for row in rows:
         try:
             node_type = NodeType(row.get("type", "").lower())
         except ValueError:
             skipped += 1
             continue
-        key = row.get("key") or row.get("name", "").lower().replace(" ", "_")
+        key = _row_key(row)
         if not key or twin.node_by_key(company_id, key):
             skipped += 1
             continue
@@ -226,6 +247,7 @@ async def upload_twin_csv(
         "created": created,
         "skipped": skipped,
         "placeholders_removed": removed,
+        "replaced_nodes": len(previous),
         "edges_created": stated + inferred,
         "edges_stated": stated,
         "edges_inferred": inferred,
@@ -331,6 +353,47 @@ def twin_dependency_paths(
     return service.dependency_paths(company_id, start)
 
 
+_TEMPLATE_HINT = "Download the template from the upload box to see the expected format."
+
+
+def _row_key(row: dict[str, str]) -> str:
+    return row.get("key") or row.get("name", "").lower().replace(" ", "_")
+
+
+def _parse_twin_csv(raw: str) -> tuple[list[dict[str, str]], str | None]:
+    """Read an uploaded supply-chain CSV. Returns (rows, error message or None).
+
+    Checks only what the twin can't be built without, so a bad file is turned
+    away before the current twin is replaced: a header with ``type`` and
+    ``name``, and at least one supplier row.
+    """
+    if not raw.strip():
+        return [], f"The file is empty. {_TEMPLATE_HINT}"
+    reader = csv.DictReader(io.StringIO(raw))
+    headers = {(h or "").strip().lower() for h in (reader.fieldnames or [])}
+    missing = [c for c in ("type", "name") if c not in headers]
+    if missing:
+        return [], f"The CSV is missing the column(s): {', '.join(missing)}. {_TEMPLATE_HINT}"
+
+    rows = [
+        {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if isinstance(v, str) or v is None}
+        for row in reader
+    ]
+    valid_types = {t.value for t in NodeType}
+    usable = [r for r in rows if r.get("type", "").lower() in valid_types and _row_key(r)]
+    if not usable:
+        return [], (
+            "No usable rows: each row needs a name and a type ("
+            + ", ".join(sorted(valid_types)) + f"). {_TEMPLATE_HINT}"
+        )
+    if not any(r["type"].lower() == NodeType.SUPPLIER.value for r in usable):
+        return [], (
+            "The CSV has no supplier rows, so no disruption could be matched to your "
+            f"supply chain. Add at least one row with type \"supplier\". {_TEMPLATE_HINT}"
+        )
+    return rows, None
+
+
 def _rebuild_twin(session: Session, company: Company) -> None:
     """Clear a company's derived data and rebuild its twin from the profile.
 
@@ -375,6 +438,8 @@ def _sync_graph_store(company_id: int) -> None:
 # Debounce map so the dashboard (which polls every ~10s) can safely trigger
 # seeding without re-running the pipeline over the window every few seconds.
 _last_seed: dict[int, float] = {}
+_seeding_now: set[int] = set()
+_seed_lock = threading.Lock()
 
 
 def _seed_risks_from_recent_news(company_id: int, force: bool = False) -> None:
@@ -389,14 +454,26 @@ def _seed_risks_from_recent_news(company_id: int, force: bool = False) -> None:
     """
     import time
 
+    now = time.monotonic()
+    with _seed_lock:
+        if company_id in _seeding_now:
+            return  # a check is already running for this company (e.g. repeated clicks)
+        if not force and now - _last_seed.get(company_id, 0.0) < 90.0:
+            return
+        _last_seed[company_id] = now
+        _seeding_now.add(company_id)
+    try:
+        _seed_company(company_id)
+    finally:
+        with _seed_lock:
+            _seeding_now.discard(company_id)
+
+
+def _seed_company(company_id: int) -> None:
+    """Run the (heuristic-gated, de-duped) pipeline over the recent news window."""
     from app.db.session import session_scope
     from app.repositories import CompanyRepository, NewsRepository
     from app.services import news_poller
-
-    now = time.monotonic()
-    if not force and now - _last_seed.get(company_id, 0.0) < 90.0:
-        return
-    _last_seed[company_id] = now
 
     with session_scope() as session:
         company = CompanyRepository(session).get(company_id)

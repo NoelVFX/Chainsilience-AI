@@ -168,6 +168,9 @@ export function useRebuildCompany() {
       countries: string;
       risk_tolerance: string;
       primary_products: string;
+      // True when a CSV upload follows: save the profile only, the upload
+      // replaces the twin.
+      has_csv?: boolean;
     }) => api.post<CompanyProfile>("/company/rebuild", payload),
     onSuccess: () => {
       // The rebuild replaces the twin, risks and actions — refresh everything.
@@ -179,12 +182,15 @@ export function useRebuildCompany() {
 }
 
 export function useUploadTwinCsv() {
+  const qc = useQueryClient();
   return useMutation({
     mutationFn: (file: File) => {
       const form = new FormData();
       form.append("file", file);
       return api.upload<{
         created: number;
+        skipped: number;
+        replaced_nodes: number;
         edges_created: number;
         edges_inferred: number;
         problems: string[];
@@ -194,6 +200,8 @@ export function useUploadTwinCsv() {
         form,
       );
     },
+    // The upload replaces the twin, risks and actions — refresh everything.
+    onSuccess: () => qc.invalidateQueries(),
   });
 }
 

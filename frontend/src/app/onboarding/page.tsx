@@ -13,6 +13,10 @@ import {
   useUploadTwinCsv,
   useVerifyOtp,
 } from "@/lib/hooks";
+import { checkSupplyChainCsv } from "@/lib/supplyChainCsv";
+
+/** The account/company step worked but the supply-chain file was rejected. */
+class CsvUploadError extends Error {}
 
 /**
  * Screen 2 — Company Onboarding. Creates a real account (email + password) and
@@ -71,35 +75,57 @@ export default function OnboardingPage() {
     return true;
   }
 
+  // The supply-chain CSV is required: it is what alerts are matched against.
+  async function validateFile(): Promise<boolean> {
+    if (!file) {
+      setError("Upload your supply chain CSV to continue. Download the template if you need a starting point.");
+      return false;
+    }
+    const problem = await checkSupplyChainCsv(file);
+    if (problem) {
+      setError(problem);
+      return false;
+    }
+    return true;
+  }
+
   // Build the company + twin. Shared by the verified-signup path and the
-  // already-signed-in path.
+  // already-signed-in path. The CSV builds the twin, so no placeholder twin is
+  // made first.
   async function completeOnboarding() {
-    // With a CSV on the way, skip the placeholder twin so no risks are built
-    // on invented suppliers before the real ones arrive.
-    await onboarding.mutateAsync({ ...form, has_csv: Boolean(file) });
-    if (file) {
-      try {
-        await uploadCsv.mutateAsync(file);
-      } catch {
-        // The upload failed: fall back to a placeholder twin from the profile
-        // so the dashboard can still watch the company's countries.
-        await onboarding.mutateAsync({ ...form, has_csv: false });
-      }
+    await onboarding.mutateAsync({ ...form, has_csv: true });
+    try {
+      await uploadCsv.mutateAsync(file as File);
+    } catch (e) {
+      throw new CsvUploadError(
+        e instanceof ApiError ? e.message : "The supply chain file couldn't be uploaded.",
+      );
     }
     router.push("/dashboard");
+  }
+
+  // The account exists by now: go back to the form, skip sign-up on retry,
+  // and ask for a corrected file.
+  function handleCsvFailure(e: CsvUploadError) {
+    setHasSession(true);
+    setPhase("form");
+    setFile(null);
+    setError(`Your account is ready, but the supply chain file couldn't be used: ${e.message} Choose a corrected file and press Build again.`);
   }
 
   // Form step: either email a code (new account) or skip straight through
   // (already authenticated).
   async function handlePrimary() {
     setError(null);
+    if (!(await validateFile())) return;
 
     if (hasSession) {
       setBusy(true);
       try {
         await completeOnboarding();
       } catch (e) {
-        setError(e instanceof ApiError ? e.message : "Something went wrong. Please try again.");
+        if (e instanceof CsvUploadError) handleCsvFailure(e);
+        else setError(e instanceof ApiError ? e.message : "Something went wrong. Please try again.");
       } finally {
         setBusy(false);
       }
@@ -142,7 +168,9 @@ export default function OnboardingPage() {
       });
       await completeOnboarding();
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
+      if (e instanceof CsvUploadError) {
+        handleCsvFailure(e);
+      } else if (e instanceof ApiError && e.status === 409) {
         setError("This email is already registered — sign in instead.");
       } else {
         setError(e instanceof ApiError ? e.message : "Verification failed. Please try again.");
@@ -299,7 +327,7 @@ export default function OnboardingPage() {
               </div>
               <label className="dropzone block cursor-pointer rounded-panel border-[1.5px] border-dashed border-line-strong bg-inset p-[22px] text-center">
                 <div className="text-[13px] font-semibold text-text">
-                  {file ? `Selected: ${file.name}` : "Drop CSV file here (optional)"}
+                  {file ? `Selected: ${file.name}` : "Drop your supply chain CSV here (required)"}
                 </div>
                 <div className="mt-1 font-mono text-xs text-muted">
                   columns: key,type,name,country,dependency_share,alt_suppliers,
@@ -321,7 +349,12 @@ export default function OnboardingPage() {
                   type="file"
                   accept=".csv"
                   className="hidden"
-                  onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                  // Clear the value so choosing the same (fixed) file again still fires onChange.
+                  onClick={(e) => (e.currentTarget.value = "")}
+                  onChange={(e) => {
+                    setFile(e.target.files?.[0] ?? null);
+                    setError(null);
+                  }}
                 />
               </label>
 
