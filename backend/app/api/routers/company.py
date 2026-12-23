@@ -166,7 +166,9 @@ async def upload_twin_csv(
 
     Columns (header row, case-insensitive): ``key,type,name,country`` plus
     optional numeric attributes (dependency_share, alt_suppliers,
-    coverage_days, monthly_revenue, …) and optional relationship columns that
+    coverage_days, monthly_revenue, and the mitigation figures switch_cost,
+    switch_lead_days, unit_cost, daily_usage, restock_lead_days,
+    air_freight_cost_per_day, air_freight_lead_days) and optional relationship columns that
     say who feeds what, each a ";"-separated list of keys:
 
     * ``supplies``    on supplier rows — the components (or products) it supplies
@@ -200,6 +202,11 @@ async def upload_twin_csv(
     numeric_attrs = (
         "dependency_share", "lead_time_days", "reliability", "risk", "alt_suppliers",
         "inventory", "safety_stock", "coverage_days", "monthly_revenue", "margin",
+        # Mitigation costs and lead times, so the scenario simulator can price
+        # its options from the company's own figures (see scenario.py).
+        "switch_cost", "switch_lead_days",                       # supplier rows
+        "unit_cost", "daily_usage", "restock_lead_days",          # component rows
+        "air_freight_cost_per_day", "air_freight_lead_days",      # component rows
     )
     for row in rows:
         try:

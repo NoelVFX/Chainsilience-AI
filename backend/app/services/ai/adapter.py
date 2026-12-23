@@ -49,6 +49,15 @@ def _extract_json(text: str) -> Any | None:
 _REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 
+# Every prompt that writes prose or figures for the user carries this rule:
+# this is business-critical data and numbers must come from the company's own.
+_NO_MADE_UP_FIGURES = (
+    "Use only numbers present in the context. Where a figure is missing, null, 0 "
+    "for revenue, or 'Not on file', write 'not on file' — never estimate, invent "
+    "or round up a dollar amount, percentage, day count or supplier count."
+)
+
+
 def _is_reasoning_model(model: str) -> bool:
     """True for OpenAI reasoning models (GPT-5.x, GPT-6, o-series)."""
     return model.lower().rsplit("/", 1)[-1].startswith(_REASONING_PREFIXES)
@@ -255,8 +264,10 @@ class AIClient:
         out = self._chat(
             "Extract a structured supply-chain disruption event as JSON with keys: "
             "type, location, country, companies (array), industries (array), "
-            "products (array), duration_days (int), severity "
-            "(critical|high|medium|low), confidence (0-1). Respond ONLY with JSON.",
+            "products (array), duration_days (int: how many days the article SAYS "
+            "the disruption will last; 0 if the article doesn't say — never "
+            "estimate it), severity (critical|high|medium|low), confidence (0-1). "
+            "Respond ONLY with JSON.",
             f"{headline}\n{body}",
             json_mode=True,
             temperature=0.0,
@@ -292,7 +303,8 @@ class AIClient:
     def risk_reasoning(self, context: dict[str, Any]) -> str:
         out = self._chat(
             "You are a supply-chain risk analyst. Explain the risk in 2-3 sentences, "
-            "citing the dependency share, inventory coverage, and lack of alternates.",
+            "citing the dependency share, inventory coverage, and alternates where "
+            "they are given. " + _NO_MADE_UP_FIGURES,
             json.dumps(context),
         )
         return out.strip() if out else context.get("fallback_reasoning", "")
@@ -307,7 +319,7 @@ class AIClient:
             "critical|high|medium|low, \"department\": string, "
             "\"estimated_benefit\": string, \"estimated_cost\": string, "
             "\"horizon\": immediate|short_term|long_term, \"days_to_deadline\": "
-            "int}. Respond ONLY with the JSON array.",
+            "int}. " + _NO_MADE_UP_FIGURES + " Respond ONLY with the JSON array.",
             json.dumps(context),
             json_mode=True,
         )
@@ -318,8 +330,8 @@ class AIClient:
     def generate_email(self, kind: str, context: dict[str, Any]) -> tuple[str, str]:
         out = self._chat(
             "You draft concise, professional business emails for supply-chain "
-            "operations. Respond ONLY with JSON: {\"subject\": string, "
-            "\"body\": string}.",
+            "operations. " + _NO_MADE_UP_FIGURES + " Respond ONLY with JSON: "
+            "{\"subject\": string, \"body\": string}.",
             f"Draft a {kind} email. Context: {json.dumps(context)}",
             json_mode=True,
             temperature=0.4,
@@ -332,7 +344,8 @@ class AIClient:
     # -- Module 6: executive report ------------------------------------------
     def executive_report(self, context: dict[str, Any]) -> str:
         out = self._chat(
-            "You write a concise executive risk briefing (bulleted, <150 words).",
+            "You write a concise executive risk briefing (bulleted, <150 words). "
+            + _NO_MADE_UP_FIGURES,
             json.dumps(context),
         )
         return out.strip() if out else context.get("fallback_report", "")

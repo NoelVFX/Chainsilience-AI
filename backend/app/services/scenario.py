@@ -7,90 +7,26 @@ Given a risk, simulate candidate mitigation strategies tailored to:
 - the company's own records retrieved from its RAG index (twin, earlier risks,
   mitigation history) — there is no external case-study corpus
 
-Falls back to deterministic templates when no LLM or no RAG corpus.
+Every figure on an option comes from the company's own data (and the
+disruption length the news article states) or reads "Not on file". The
+standard options are built in ``_options_from_data``; the LLM, when available,
+only proposes extra tailored options and explains them — it never supplies a
+number.
 """
 from __future__ import annotations
 
 import json
 import re
-import logging
-from dataclasses import dataclass
 from typing import Any
 
 from app.core.logging import get_logger
 from app.models.entities import Risk
 from app.services.ai.adapter import ai_client
 from app.services.rag_company import get_company_rag
+from app.services.impact import NOT_ON_FILE
 from app.services.monte_carlo import MonteCarloService
 
 logger = get_logger(__name__)
-
-
-_REFERENCE_LOSS = 2_400_000.0
-
-
-@dataclass(frozen=True)
-class _Template:
-    id: str
-    name: str
-    reduction: float          # 0-1
-    cost_ref: float           # $ at the reference loss
-    recovery_weeks: int
-    financial_ref: float      # net $ impact at reference loss (negative)
-
-
-# Fallback deterministic templates (used when AI unavailable or RAG empty)
-_TEMPLATES: list[_Template] = [
-    _Template("none", "No Action", 0.0, 0.0, 6, -2_400_000),
-    _Template("switch", "Switch Supplier", 0.64, 180_000, 3, -620_000),
-    _Template("air", "Use Air Freight", 0.41, 95_000, 2, -980_000),
-    _Template("inventory", "Increase Safety Stock", 0.37, 140_000, 5, -1_100_000),
-]
-
-
-# Event-type specific strategy adjustments
-_EVENT_STRATEGY_MODS: dict[str, dict[str, dict[str, float]]] = {
-    "earthquake": {
-        "switch": {"reduction": 0.15, "cost": 1.5, "recovery": 1.5},
-        "air": {"reduction": -0.1, "cost": 2.0, "recovery": 0.5},
-        "inventory": {"reduction": 0.05, "cost": 1.2, "recovery": 1.0},
-    },
-    "factory_fire": {
-        "switch": {"reduction": 0.1, "cost": 1.3, "recovery": 1.2},
-        "air": {"reduction": 0.05, "cost": 1.8, "recovery": 0.8},
-        "inventory": {"reduction": 0.1, "cost": 1.0, "recovery": 1.0},
-    },
-    "port_congestion": {
-        "switch": {"reduction": -0.05, "cost": 1.2, "recovery": 1.0},
-        "air": {"reduction": 0.2, "cost": 1.5, "recovery": -0.5},
-        "inventory": {"reduction": 0.15, "cost": 1.1, "recovery": 0.5},
-    },
-    "strike": {
-        "switch": {"reduction": 0.1, "cost": 1.1, "recovery": 1.0},
-        "air": {"reduction": 0.1, "cost": 1.3, "recovery": 0.5},
-        "inventory": {"reduction": 0.05, "cost": 1.0, "recovery": 1.0},
-    },
-    "cyberattack": {
-        "switch": {"reduction": -0.1, "cost": 1.5, "recovery": 1.5},
-        "air": {"reduction": -0.2, "cost": 1.2, "recovery": 1.0},
-        "inventory": {"reduction": 0.0, "cost": 1.0, "recovery": 1.0},
-    },
-    "export_restriction": {
-        "switch": {"reduction": 0.2, "cost": 1.8, "recovery": 2.0},
-        "air": {"reduction": -0.15, "cost": 1.5, "recovery": 1.0},
-        "inventory": {"reduction": 0.1, "cost": 1.2, "recovery": 1.5},
-    },
-    "commodity_price": {
-        "switch": {"reduction": 0.1, "cost": 1.2, "recovery": 1.0},
-        "air": {"reduction": -0.1, "cost": 1.1, "recovery": 1.0},
-        "inventory": {"reduction": 0.15, "cost": 1.3, "recovery": 0.5},
-    },
-    "weather": {
-        "switch": {"reduction": 0.05, "cost": 1.2, "recovery": 1.0},
-        "air": {"reduction": 0.1, "cost": 1.4, "recovery": 0.5},
-        "inventory": {"reduction": 0.1, "cost": 1.1, "recovery": 1.0},
-    },
-}
 
 
 def _money(value: float) -> str:
@@ -103,53 +39,19 @@ def _money(value: float) -> str:
     return f"{sign}${v:.0f}"
 
 
-def _pct(value: float) -> str:
-    return f"{int(round(value * 100))}%"
-
-
-def _parse_money(text: str | int | float) -> float:
-    if not text:
-        return 0.0
-    if isinstance(text, (int, float)):
-        return float(text)
-    sign = -1.0 if "-" in text else 1.0
-    m = re.search(r"(\d+(?:\.\d+)?)\s*([KMB])?", text.replace(",", ""), re.IGNORECASE)
-    if not m:
-        return 0.0
-    val = float(m.group(1))
-    mult = {"k": 1e3, "m": 1e6, "b": 1e9}.get((m.group(2) or "").lower(), 1.0)
-    return sign * val * mult
-
-
-def _parse_pct(text: str | int | float) -> float:
-    """A 0-0.95 fraction from whatever form the model used.
-
-    Models return 0.64, 64, "64%" or "0.64" interchangeably; anything above 1
-    is read as a percentage. The result is clamped: no mitigation removes all
-    risk, and a negative reduction is not a mitigation.
-    """
-    if isinstance(text, bool):
-        return 0.0
-    if isinstance(text, (int, float)):
-        value = float(text)
-        is_percent = value > 1
-    else:
-        m = re.search(r"(\d+(?:\.\d+)?)", text or "")
-        if not m:
-            return 0.0
-        value = float(m.group(1))
-        is_percent = "%" in (text or "") or value > 1
-    if is_percent:
-        value /= 100.0
-    return max(0.0, min(0.95, value))
-
-
-def _parse_weeks(value: Any, default: int = 4) -> int:
+def _number(value: Any) -> float | None:
+    """A CSV figure as a float, or None when it is missing or not a number."""
+    if isinstance(value, bool) or value is None or value == "":
+        return None
     try:
-        weeks = int(round(float(re.search(r"\d+(?:\.\d+)?", str(value)).group(0))))
-    except (AttributeError, TypeError, ValueError):
-        return default
-    return max(1, min(52, weeks))
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# Disruptions that hold goods up in transit rather than stopping the supplier
+# from producing: only for these can flying goods in restore supply.
+_LOGISTICS_EVENTS = {"port_congestion", "strike", "weather"}
 
 
 _EVENT_TYPES = (
@@ -205,10 +107,13 @@ class ScenarioService:
         (re)generating, never on every read.
         """
         context = self._build_context(risk, twin_nodes, twin_edges)
-        scenarios = self._generate_with_ai(context, risk.company_id)
-        if scenarios:
-            return scenarios
-        return self._generate_deterministic(context)
+        options = self._options_from_data(context)
+        tailored = self._generate_with_ai(context, risk.company_id)
+        if tailored:
+            # Keep the computed No Action baseline; the model's options
+            # replace the generic ones.
+            return [options[0]] + tailored
+        return options
 
     def _build_context(
         self,
@@ -242,6 +147,26 @@ class ScenarioService:
             supplier_attrs["alt_suppliers"] = int(float(twin_attrs["alt_suppliers"]))
         if twin_attrs.get("dependency_share") is not None:
             supplier_attrs["dependency_share"] = float(twin_attrs["dependency_share"])
+        for col in ("switch_cost", "switch_lead_days"):
+            if _number(twin_attrs.get(col)) is not None:
+                supplier_attrs[col] = _number(twin_attrs[col])
+
+        # The components this supplier supplies, with their own figures.
+        components: list[dict] = []
+        if twin_nodes:
+            sup_node = next(
+                (n for n in twin_nodes if n.type.value == "supplier"
+                 and n.name.lower() == (risk.supplier or "").lower()),
+                None,
+            )
+            if sup_node is not None:
+                supplied = {e.target_key for e in twin_edges or []
+                            if e.source_key == sup_node.key and e.type.value == "supplies"}
+                components = [
+                    {"name": n.name, **{k: _number(v) for k, v in (n.attributes or {}).items()
+                                        if _number(v) is not None}}
+                    for n in twin_nodes if n.key in supplied and n.type.value == "component"
+                ]
         for f in risk.factors or []:
             label = f.get("label", "")
             if label == "Alternative Suppliers" and "alt_suppliers" not in supplier_attrs:
@@ -264,8 +189,18 @@ class ScenarioService:
                         coverage_days = float(m.group(1))
                     break
 
-        # Revenue at risk: None when the company hasn't given product revenue.
+        # Monthly revenue exposed: None when the company hasn't given product
+        # revenue and dependency share.
         revenue_at_risk = risk.revenue_at_risk or None
+
+        # Disruption length: only when the news article stated it (the impact
+        # service writes "<n> days (per the article)").
+        duration_days: float | None = None
+        for t in risk.impact or []:
+            value = str(t.get("value", ""))
+            if t.get("label") == "Recovery Time" and "per the article" in value:
+                m = re.search(r"(\d+(?:\.\d+)?)", value)
+                duration_days = float(m.group(1)) if m else None
 
         # Monte Carlo stoppage probability (None if it could not be computed).
         stoppage_prob: float | None = None
@@ -274,7 +209,8 @@ class ScenarioService:
                 mc_inputs = self.monte_carlo.inputs_from_risk(
                     risk, twin_attrs, coverage_hint, event_type
                 )
-                stoppage_prob = self.monte_carlo.stoppage_probability(mc_inputs)
+                if mc_inputs is not None:
+                    stoppage_prob = self.monte_carlo.stoppage_probability(mc_inputs)
             except Exception:  # noqa: BLE001 — never block scenarios on the simulation
                 logger.warning("Monte Carlo failed for risk %s.", risk.id, exc_info=True)
 
@@ -284,7 +220,9 @@ class ScenarioService:
             "event_country": event_country,
             "supplier": risk.supplier,
             "supplier_attrs": supplier_attrs,
+            "components": components,
             "coverage_days": coverage_days,
+            "duration_days": duration_days,
             "revenue_at_risk": revenue_at_risk,
             "risk_score": risk.score,
             "risk_severity": risk.severity.value if risk.severity else "medium",
@@ -406,32 +344,30 @@ class ScenarioService:
             scenarios = data["scenarios"]
             logger.info("AI generated %d scenarios", len(scenarios))
             for i, s in enumerate(scenarios):
-                logger.debug(
-                    "AI scenario %d: id=%s, name=%s, reduction=%s, cost=%s, recovery=%s, financial=%s",
-                    i, s.get("id"), s.get("name"), s.get("risk_reduction"), s.get("cost"),
-                    s.get("recovery_weeks"), s.get("financial_impact")
-                )
+                logger.debug("AI scenario %d: id=%s, name=%s", i, s.get("id"), s.get("name"))
 
-            # Validate and format
-            # Validate and format. Every number is parsed defensively and
-            # clamped; a scenario missing its core fields is dropped rather
-            # than filled with a made-up default.
+            # Keep only the model's names and reasoning. Its numbers would be
+            # guesses, so every figure is "Not on file"; a "do nothing" option
+            # is dropped because the computed baseline already covers it.
             formatted = []
-            seen_ids: set[str] = set()
+            seen_ids: set[str] = {"none"}
             for i, s in enumerate(scenarios):
-                if not isinstance(s, dict) or not s.get("name") or "risk_reduction" not in s:
+                if not isinstance(s, dict) or not s.get("name"):
                     continue
-                sid = str(s.get("id") or f"ai_{i}")
+                name = str(s["name"])[:120]
+                if re.search(r"\b(no action|do nothing|status quo|accept the risk)\b", name, re.I):
+                    continue
+                sid = re.sub(r"[^a-z0-9_]+", "_", str(s.get("id") or f"ai_{i}").lower()) or f"ai_{i}"
                 if sid in seen_ids:
                     sid = f"{sid}_{i}"
                 seen_ids.add(sid)
                 formatted.append({
                     "id": sid,
-                    "name": str(s["name"])[:120],
-                    "risk_reduction": _pct(_parse_pct(s.get("risk_reduction"))),
-                    "cost": _money(abs(_parse_money(s.get("cost", 0)))),
-                    "recovery": f"{_parse_weeks(s.get('recovery_weeks'))} weeks",
-                    "financial": _money(_parse_money(s.get("financial_impact", 0))),
+                    "name": name,
+                    "risk_reduction": NOT_ON_FILE,
+                    "cost": NOT_ON_FILE,
+                    "recovery": NOT_ON_FILE,
+                    "financial": NOT_ON_FILE,
                     "rationale": str(s.get("rationale", ""))[:600],
                     "source": "ai_rag",
                 })
@@ -475,7 +411,8 @@ RISK CONTEXT:
 - Supplier Dependency: {f"{dep:.0%}" if dep is not None else unknown}
 - Qualified Alternative Suppliers: {alt if alt is not None else unknown}
 - Inventory Coverage: {f"{cov:.0f} days" if cov is not None else unknown}
-- Revenue at Risk: {f"${revenue:,.0f}" if revenue else unknown}
+- Monthly Revenue Depending on This Supplier: {f"${revenue:,.0f}" if revenue else unknown}
+- Disruption Length Stated in the Article: {f"{context['duration_days']:.0f} days" if context.get("duration_days") else unknown}
 - Risk Score: {context['risk_score']}/100 ({context['risk_severity']})
 - Production Stoppage Probability: {f"{stop:.0%}" if stop is not None else unknown}
 - Risk Factors (0-100 risk contributions, higher = riskier): {json.dumps(context['factors'])}
@@ -487,111 +424,179 @@ studies or industry playbooks:
 {rag_context or "(none retrieved)"}
 
 TASK:
-Generate mitigation scenarios tailored to THIS SPECIFIC disruption type and supplier context.
-Consider: event physics (earthquake=physical damage, port=logistics, cyber=digital, etc.),
-supplier alternatives, inventory reality, geographic constraints.
+Propose 2-3 mitigation strategies tailored to THIS disruption type and supplier
+context. Consider: event physics (earthquake=physical damage, port=logistics,
+cyber=digital, etc.), the alternates on file, inventory reality, geography.
+Do not include a "no action" option.
 
 RESPOND WITH JSON ONLY:
 {{
   "scenarios": [
     {{
-      "id": "unique_id",
+      "id": "short_snake_case_id",
       "name": "Descriptive Strategy Name",
-      "risk_reduction": 0.0-1.0,
-      "cost": number_usd,
-      "recovery_weeks": integer,
-      "financial_impact": number_usd,  // net impact (negative = loss)
-      "rationale": "Why this fits this specific disruption type and context"
+      "rationale": "Why this fits, citing only the facts above"
     }}
   ]
 }}
 
-Guidelines:
-- Strategies must be specific to {context['event_type']} disruptions
-- Cost should scale with the revenue at risk; if it is unknown, keep costs modest and say they are indicative
-- risk_reduction is a fraction between 0 and 0.95 (0.40 means 40%)
-- Risk reduction must reflect real feasibility given alternatives/coverage
-- Include rationale referencing the specific context
-- No "Switch Supplier" scenario if there are 0 qualified alternative suppliers; propose qualifying a new one instead, with a realistic lead time
+Rules:
+- Give NO numbers of your own: no costs, percentages, durations or dollar
+  amounts. Quote a figure only if it appears above; where a fact matters and is
+  "{unknown}", say it is not on file
+- No "Switch Supplier" strategy if there are 0 qualified alternate suppliers;
+  propose qualifying a new one instead
 """
 
-    def _generate_deterministic(self, context: dict[str, Any]) -> list[dict]:
-        """Deterministic fallback: templates adjusted by event type + context."""
-        event_type = context["event_type"]
-        mods = _EVENT_STRATEGY_MODS.get(event_type, {})
-        # Unknown revenue: show costs at the reference scale and say so.
-        revenue_known = bool(context["revenue_at_risk"])
-        scale = (context["revenue_at_risk"] / _REFERENCE_LOSS) if revenue_known else 1.0
+    def _options_from_data(self, context: dict[str, Any]) -> list[dict]:
+        """The four standard options, priced only from the company's data.
 
-        # Adjust for inventory coverage (neutral when not on file).
+        Each option is a way to get supply back: an alternate supplier, extra
+        stock from another source, or flying goods in. Given when it restores
+        supply (its lead time) and what it costs, the figures follow:
+
+        * recovery  = min(disruption length, lead time)
+        * stoppage  = max(0, recovery - inventory coverage) days
+        * reduction = share of No Action's stoppage days avoided
+        * financial = -(monthly revenue exposed x stoppage / 30 + cost)
+
+        Any input that isn't on file makes the figures that need it read
+        "Not on file", and the rationale names what is missing.
+        """
+        revenue = context["revenue_at_risk"]          # monthly, exposed
         coverage = context["coverage_days"]
-        coverage_factor = (
-            max(0.5, min(2.0, 21.0 / max(1.0, coverage))) if coverage is not None else 1.0
+        duration = context.get("duration_days")
+        sup = context["supplier_attrs"]
+        alt = sup.get("alt_suppliers")
+        comps = context.get("components") or []
+        event_key = context["event_type"]
+        event = event_key.replace("_", " ")
+
+        none_stop = (
+            max(0.0, duration - coverage)
+            if duration is not None and coverage is not None else None
         )
 
-        # Adjust for alternatives (unknown is treated cautiously, like 0).
-        alt_known = context["supplier_attrs"].get("alt_suppliers")
-        alt_suppliers = alt_known if alt_known is not None else 0
-        alt_factor = 1.0 - min(0.3, alt_suppliers * 0.1)
-        caveats = []
-        if not revenue_known:
-            caveats.append("costs at a reference scale because product revenue is not on file")
-        if coverage is None:
-            caveats.append("inventory coverage not on file")
-        if alt_known is None:
-            caveats.append("alternate suppliers not on file")
+        def figures(lead: float | None, cost: float | None) -> dict:
+            out = {"risk_reduction": NOT_ON_FILE, "cost": NOT_ON_FILE,
+                   "recovery": NOT_ON_FILE, "financial": NOT_ON_FILE}
+            if cost is not None:
+                out["cost"] = _money(cost)
+            if lead is None:
+                return out
+            if duration is None:
+                out["recovery"] = f"Up to {lead:.0f} days"
+                return out
+            restored = min(duration, lead)
+            out["recovery"] = f"{restored:.0f} days"
+            if coverage is None:
+                return out
+            stop = max(0.0, restored - coverage)
+            out["risk_reduction"] = (
+                f"{round(100 * (none_stop - stop) / none_stop)}%" if none_stop else "0%"
+            )
+            if revenue and cost is not None:
+                out["financial"] = _money(-(revenue * stop / 30.0 + cost))
+            return out
 
-        out = []
-        for t in _TEMPLATES:
-            mod = mods.get(t.id, {})
-            reduction = t.reduction
-            cost = t.cost_ref
-            recovery = t.recovery_weeks
-            financial = t.financial_ref
+        def needs(*pairs: tuple[str, Any]) -> str:
+            missing = [label for label, value in pairs if value is None]
+            return ("Not on file: " + ", ".join(missing) + ".") if missing else ""
 
-            # Apply event-type modifiers
-            if mod.get("reduction"):
-                reduction += mod["reduction"]
-            if mod.get("cost"):
-                cost *= mod["cost"]
-            if mod.get("recovery"):
-                recovery = max(1, int(recovery * mod["recovery"]))
+        # --- No Action --------------------------------------------------------
+        none = {"risk_reduction": "0%", "cost": "$0",
+                "recovery": f"{duration:.0f} days (per the article)" if duration else NOT_ON_FILE,
+                "financial": NOT_ON_FILE}
+        if none_stop is not None and revenue:
+            loss = revenue * none_stop / 30.0
+            none["financial"] = _money(-loss) if loss else "$0"
+            none_why = (
+                f"Your {coverage:.0f} days of stock cover "
+                + ("all" if none_stop == 0 else f"{duration - none_stop:.0f}")
+                + f" of the {duration:.0f}-day disruption the article describes"
+                + ("." if none_stop == 0 else
+                   f", so production would stop for about {none_stop:.0f} days, losing "
+                   f"{_money(loss)} of the {_money(revenue)} of monthly revenue that "
+                   f"depends on this supplier ({_money(revenue)} x {none_stop:.0f} / 30).")
+            )
+        else:
+            none_why = "Doing nothing costs nothing up front. The loss can't be computed. " + needs(
+                ("how long the disruption lasts (the article doesn't say)", duration),
+                ("inventory coverage", coverage),
+                ("monthly_revenue and dependency_share", revenue),
+            )
 
-            # Apply context modifiers
-            if t.id == "inventory":
-                reduction *= coverage_factor
-            if t.id == "switch":
-                reduction *= alt_factor
-                if alt_suppliers == 0:
-                    reduction *= 0.3
-                    cost *= 3.0
+        # --- Switch Supplier ----------------------------------------------------
+        if alt is None:
+            switch = figures(None, None)
+            switch_why = "Alternate suppliers are not on file (alt_suppliers)."
+        elif alt == 0:
+            switch = figures(None, None)
+            switch_why = ("No qualified alternate supplier is on file, so switching means "
+                          "qualifying a new one first.")
+        else:
+            lead, cost = sup.get("switch_lead_days"), sup.get("switch_cost")
+            switch = figures(lead, cost)
+            switch_why = (f"{alt:.0f} qualified alternate supplier(s) on file"
+                          + (f"; they deliver in {lead:.0f} days" if lead is not None else "")
+                          + (f" at a one-off cost of {_money(cost)}" if cost is not None else "")
+                          + ". " + needs(("switch_lead_days", lead), ("switch_cost", cost)))
 
-            # Scale costs and financials by revenue
-            cost *= scale
-            financial *= scale
+        # --- Increase Safety Stock (extra stock from another source) -----------
+        def all_of(field: str) -> list[float] | None:
+            values = [c.get(field) for c in comps]
+            return values if comps and None not in values else None
 
-            # Clamp
-            reduction = max(0.0, min(0.95, reduction))
-            recovery = max(1, min(12, recovery))
+        covs, usage, unit = all_of("coverage_days"), all_of("daily_usage"), all_of("unit_cost")
+        restock = all_of("restock_lead_days")
+        stock_cost = (
+            sum(max(0.0, duration - c) * u * p for c, u, p in zip(covs, usage, unit))
+            if duration is not None and covs and usage and unit else None
+        )
+        stock = figures(max(restock) if restock else None, stock_cost)
+        if none_stop is not None:
+            stock_why = (
+                f"Your {coverage:.0f} days of stock already cover the {duration:.0f}-day disruption. "
+                if none_stop == 0 else
+                f"To ride out the {duration:.0f}-day disruption you need about "
+                f"{none_stop:.0f} more days of stock on top of the {coverage:.0f} on hand"
+                + (f", costing {_money(stock_cost)} (extra days x daily_usage x unit_cost)"
+                   if stock_cost is not None else "")
+                + ". "
+            )
+        else:
+            stock_why = "The gap can't be sized without the disruption length and inventory coverage. "
+        stock_why += needs(("daily_usage", usage), ("unit_cost", unit),
+                           ("restock_lead_days", restock))
 
-            out.append({
-                "id": t.id,
-                "name": t.name,
-                "risk_reduction": _pct(reduction),
-                "cost": _money(cost),
-                "recovery": f"{recovery} weeks",
-                "financial": _money(financial),
-                "rationale": (
-                    f"Rule-based estimate for a {event_type.replace('_', ' ')}"
-                    + (f", {coverage:.0f} days of coverage" if coverage is not None else "")
-                    + (f", {alt_known} alternate supplier(s)" if alt_known is not None else "")
-                    + (f" ({'; '.join(caveats)})" if caveats else "")
-                    + "."
-                ),
-                "source": "deterministic",
-            })
+        # --- Use Air Freight (only restores supply held up in transit) ---------
+        if event_key not in _LOGISTICS_EVENTS:
+            air = figures(None, None)
+            air_why = (f"Flying goods in speeds up delivery but can't replace output the "
+                       f"supplier can't make during a {event}.")
+        else:
+            air_cost_day, air_lead = all_of("air_freight_cost_per_day"), all_of("air_freight_lead_days")
+            air_cost = (
+                sum(max(0.0, duration - c) * d for c, d in zip(covs, air_cost_day))
+                if duration is not None and covs and air_cost_day else None
+            )
+            air = figures(max(air_lead) if air_lead else None, air_cost)
+            air_why = (f"Bypasses the {event} by flying the components in"
+                       + (f", costing {_money(air_cost)} for the days your stock doesn't cover"
+                          if air_cost is not None else "")
+                       + ". " + needs(("air_freight_cost_per_day", air_cost_day),
+                                      ("air_freight_lead_days", air_lead)))
 
-        return out
+        def option(oid, name, why, figs):
+            return {"id": oid, "name": name, **figs, "rationale": why.strip(),
+                    "source": "company_data"}
+
+        return [
+            option("none", "No Action", none_why, none),
+            option("switch", "Switch Supplier", switch_why, switch),
+            option("air", "Use Air Freight", air_why, air),
+            option("inventory", "Increase Safety Stock", stock_why, stock),
+        ]
 
     def get(self, risk: Risk, scenario_id: str, twin_nodes: list[Any] = None, twin_edges: list[Any] = None) -> dict | None:
         """Get a specific scenario by ID."""

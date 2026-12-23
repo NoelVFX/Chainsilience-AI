@@ -29,30 +29,38 @@ _PRIORITIES = {
 }
 
 
-def _money(text: str) -> float:
-    """Parse "$180K" / "-$1.1M" / "$0" → float dollars."""
+def _money(text: str) -> float | None:
+    """Parse "$180K" / "-$1.1M" / "$0" → float dollars; None for "Not on file"."""
     if not text:
-        return 0.0
+        return None
     sign = -1.0 if "-" in text else 1.0
     m = re.search(r"(\d+(?:\.\d+)?)\s*([KMB])?", text.replace(",", ""), re.IGNORECASE)
     if not m:
-        return 0.0
+        return None
     value = float(m.group(1))
     mult = {"k": 1e3, "m": 1e6, "b": 1e9}.get((m.group(2) or "").lower(), 1.0)
     return sign * value * mult
 
 
-def _pct(text: str) -> float:
+def _pct(text: str) -> float | None:
     m = re.search(r"(\d+(?:\.\d+)?)", text or "")
-    return (float(m.group(1)) / 100.0) if m else 0.0
+    return (float(m.group(1)) / 100.0) if m else None
 
 
-def _weeks(text: str) -> float:
+def _weeks(text: str) -> float | None:
+    """Recovery in weeks; values given in days are converted."""
     m = re.search(r"(\d+(?:\.\d+)?)", text or "")
-    return float(m.group(1)) if m else 0.0
+    if not m:
+        return None
+    value = float(m.group(1))
+    return value / 7.0 if "day" in (text or "").lower() else value
 
 
-def _minmax(values: list[float]) -> list[float]:
+def _minmax(values: list[float | None]) -> list[float]:
+    # An objective with a missing value for any option is left out of the
+    # comparison (neutral for all) rather than reading "Not on file" as $0.
+    if any(v is None for v in values):
+        return [0.5 for _ in values]
     lo, hi = min(values), max(values)
     if hi - lo < 1e-9:
         return [0.5 for _ in values]  # all equal → neutral
@@ -71,8 +79,28 @@ class MitigationScorer:
     PRIORITIES = tuple(_PRIORITIES.keys())
 
     def rank(self, scenarios: list[dict], priority: str = "balanced") -> list[dict]:
-        if not scenarios:
-            return []
+        """Rank the options whose four figures are all on file; list the rest
+        after them, unranked (rank 0), since any place they took would rest on
+        figures that aren't there."""
+        priced = [s for s in scenarios if self.priced(s)]
+        unranked = [{**s, "rank": 0, "score": 0} for s in scenarios if not self.priced(s)]
+        if len(priced) < 2:
+            return [{**s, "rank": 0, "score": 0} for s in scenarios]
+        return self._rank_priced(priced, priority) + unranked
+
+    @staticmethod
+    def priced(scenario: dict) -> bool:
+        return None not in (
+            _pct(scenario["risk_reduction"]), _money(scenario["cost"]),
+            _weeks(scenario["recovery"]), _money(scenario["financial"]),
+        )
+
+    @classmethod
+    def comparable(cls, scenarios: list[dict]) -> bool:
+        """True when at least two options have all their figures on file."""
+        return sum(cls.priced(s) for s in scenarios) >= 2
+
+    def _rank_priced(self, scenarios: list[dict], priority: str) -> list[dict]:
         weights = _PRIORITIES.get(priority, _BASE)
 
         reductions = [_pct(s["risk_reduction"]) for s in scenarios]
@@ -83,7 +111,7 @@ class MitigationScorer:
         # Normalise each objective to 0-1 (higher = better for that objective).
         risk_n = _minmax(reductions)
         # Service: shorter recovery is better → invert.
-        service_n = _minmax([-r for r in recoveries])
+        service_n = _minmax([None if r is None else -r for r in recoveries])
         fin_n = _minmax(financials)  # less negative is already larger → better
         cost_n = _minmax(costs)      # higher cost = worse; subtracted below
 

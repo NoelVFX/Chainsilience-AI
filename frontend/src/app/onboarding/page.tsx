@@ -334,6 +334,10 @@ export default function OnboardingPage() {
                   coverage_days,monthly_revenue,supplies,requires
                 </div>
                 <div className="mt-1 text-xs text-muted">
+                  Optional: switch_cost, switch_lead_days, unit_cost, daily_usage,
+                  restock_lead_days and air freight figures let the simulator price mitigations.
+                </div>
+                <div className="mt-1 text-xs text-muted">
                   List each supplier&apos;s component keys under &ldquo;supplies&rdquo;
                   (separate with ;) so alerts reach the right supplier.{" "}
                   <a

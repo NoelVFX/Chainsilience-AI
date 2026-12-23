@@ -33,7 +33,7 @@ from app.services.event_extraction import EventExtractionService
 from app.services.impact import NOT_ON_FILE, ImpactService
 from app.services.matching import MatchingService
 from app.services.risk_scoring import RiskScoringService
-from app.services.scenario import ScenarioService, _parse_pct
+from app.services.scenario import ScenarioService
 
 CO = 1
 S, C, P, F, U = (NodeType.SUPPLIER, NodeType.COMPONENT, NodeType.PRODUCT,
@@ -248,8 +248,10 @@ class ImpactTests(_Offline):
         g = _graph()
         m = MatchingService().match(_event("Taiwan"), g, text="Earthquake in Taiwan, TSMC")
         tiles, revenue = ImpactService().predict(m, g, score=70)
-        self.assertAlmostEqual(revenue, 12_000_000 * 0.55 * 0.70)
-        self.assertEqual(dict((t["label"], t["value"]) for t in tiles)["Revenue at Risk"], "$4.6M")
+        # Monthly revenue of the affected products × the supplier's share:
+        # both are the company's own numbers; the risk score plays no part.
+        self.assertAlmostEqual(revenue, 12_000_000 * 0.55)
+        self.assertEqual(dict((t["label"], t["value"]) for t in tiles)["Revenue at Risk"], "$6.6M")
 
     def test_unknown_revenue_is_reported_not_invented(self) -> None:
         nodes = _nodes()
@@ -304,13 +306,6 @@ class ScenarioContextTests(_Offline):
                  chain=["Taiwan Port Congestion"])
         self.assertEqual(ScenarioService()._infer_event_type(r), "port_congestion")
 
-    def test_ai_percentages_are_normalised_and_clamped(self) -> None:
-        self.assertAlmostEqual(_parse_pct(0.64), 0.64)
-        self.assertAlmostEqual(_parse_pct(64), 0.64)
-        self.assertAlmostEqual(_parse_pct("64%"), 0.64)
-        self.assertAlmostEqual(_parse_pct(150), 0.95)
-        self.assertEqual(_parse_pct(-0.2), 0.0)
-
     def test_ai_scenarios_are_validated(self) -> None:
         reply = ('{"scenarios": ['
                  '{"id": "a", "name": "Qualify second fab", "risk_reduction": 64, "cost": 250000,'
@@ -323,9 +318,12 @@ class ScenarioContextTests(_Offline):
             svc = ScenarioService()
             with patch.object(svc.rag, "available", return_value=False):
                 out = svc.generate(risk, nodes, edges)
-        self.assertEqual(len(out), 1)  # the nameless scenario is dropped
-        self.assertEqual(out[0]["risk_reduction"], "64%")
-        self.assertEqual(out[0]["recovery"], "6 weeks")
+        # The computed No Action baseline, then the one named model option;
+        # the nameless one is dropped and the model's numbers are not kept.
+        self.assertEqual([o["id"] for o in out], ["none", "a"])
+        self.assertEqual(out[1]["name"], "Qualify second fab")
+        for field in ("risk_reduction", "cost", "recovery", "financial"):
+            self.assertEqual(out[1][field], NOT_ON_FILE)
 
     def test_prompt_labels_rag_as_company_records(self) -> None:
         nodes, edges = _nodes(), _edges()
@@ -362,12 +360,11 @@ class AiAssessmentGuardTests(_Offline):
         self.assertEqual([f["label"] for f in factors], ["Event Severity", "Alternative Suppliers"])
         self.assertEqual(factors[0]["value"], 80)
 
-    def test_model_revenue_is_bounded_by_the_baseline(self) -> None:
-        _, _, _, revenue, _, tiles = self._run({"revenue_at_risk": 50_000_000}, revenue=4_000_000)
-        self.assertEqual(revenue, 4_000_000)
-        _, _, _, revenue, _, tiles = self._run({"revenue_at_risk": 5_000_000}, revenue=4_000_000)
-        self.assertEqual(revenue, 5_000_000)
-        self.assertEqual(tiles[0]["value"], "$5.0M")
+    def test_model_cannot_change_revenue(self) -> None:
+        for model_revenue in (50_000_000, 5_000_000):
+            _, _, _, revenue, _, tiles = self._run({"revenue_at_risk": model_revenue}, revenue=4_000_000)
+            self.assertEqual(revenue, 4_000_000)
+            self.assertEqual(tiles[0]["value"], "x")
 
 
 # --------------------------------------------------------------------------

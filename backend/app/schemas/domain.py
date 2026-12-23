@@ -72,7 +72,7 @@ class DashboardResponse(BaseModel):
 # --- Risk detail -------------------------------------------------------------
 class Factor(BaseModel):
     label: str
-    value: int
+    value: int | None = None  # None = not on file (left out of the score)
 
 
 class ImpactTile(BaseModel):
@@ -106,6 +106,7 @@ class ScenarioTile(BaseModel):
     cost: str
     recovery: str
     financial: str
+    rationale: str = ""  # what the company's data says about this option
     score: int = 0  # 0-100 multi-objective fit for the chosen priority
     rank: int = 0
 
@@ -115,6 +116,9 @@ class ScenarioResponse(BaseModel):
     risk_title: str
     scenarios: list[ScenarioTile]
     priority: str = "balanced"
+    # False when the figures needed to compare the options aren't on file, so
+    # they are listed but not ranked.
+    ranked: bool = True
 
 
 class ApproveScenarioRequest(BaseModel):

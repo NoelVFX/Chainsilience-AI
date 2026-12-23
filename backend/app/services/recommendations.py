@@ -5,6 +5,7 @@ Turns a scored risk + simulated scenarios into prioritised, ownable actions
 """
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from dataclasses import dataclass
 
@@ -12,9 +13,22 @@ from app.core.logging import get_logger
 from app.models.entities import ActionStatus, Risk, Severity
 from app.models.entities import _utcnow
 from app.services.ai.adapter import ai_client
+from app.services.impact import NOT_ON_FILE, revenue_on_file
 from app.services.scenario import ScenarioService
 
 logger = get_logger(__name__)
+
+
+_FIGURE = re.compile(r"-?\$\s?\d[\d,]*(?:\.\d+)?\s*[KMB]?|\d+(?:\.\d+)?\s*%", re.IGNORECASE)
+
+
+def _known_figures_only(text: str, allowed: set[str]) -> str:
+    """Return ``text`` if every dollar or percentage figure in it is one that is
+    on file; otherwise "Not on file" (the model invented a number)."""
+    for figure in _FIGURE.findall(text or ""):
+        if figure.replace(" ", "") not in allowed:
+            return NOT_ON_FILE
+    return text
 
 
 @dataclass
@@ -48,7 +62,10 @@ class RecommendationService:
                 "risk_title": risk.title,
                 "severity": risk.severity.value,
                 "score": risk.score,
-                "revenue_at_risk": risk.revenue_at_risk,
+                # None, not 0, when the company's revenue isn't on file.
+                "revenue_at_risk": (
+                    risk.revenue_at_risk if revenue_on_file(risk) and risk.revenue_at_risk else None
+                ),
                 "supplier": risk.supplier,
                 "reasoning": risk.reasoning,
                 "scenarios": scenarios,
@@ -57,6 +74,9 @@ class RecommendationService:
         if not raw:
             return []
         base = _utcnow()
+        # The model may only repeat figures that are already on file (the
+        # options' own figures); anything else it wrote is replaced.
+        allowed = {str(s.get(k, "")) for s in scenarios for k in ("cost", "financial", "risk_reduction")}
         out: list[Recommendation] = []
         for item in raw[:4]:
             try:
@@ -69,8 +89,9 @@ class RecommendationService:
                     title=str(item.get("title", "Mitigation action")),
                     priority=priority,
                     department=str(item.get("department", "Operations")),
-                    estimated_benefit=str(item.get("estimated_benefit", "")),
-                    estimated_cost=str(item.get("estimated_cost", "")),
+                    estimated_benefit=_known_figures_only(str(item.get("estimated_benefit", "")), allowed),
+                    estimated_cost=_known_figures_only(str(item.get("estimated_cost", "")), allowed)
+                    or NOT_ON_FILE,
                     deadline=(base + timedelta(days=days)).strftime("%b %d"),
                     horizon=str(item.get("horizon", "short_term")),
                 )
@@ -92,12 +113,14 @@ class RecommendationService:
                 Recommendation(
                     f"Draft customer notification — {risk.title}",
                     Severity.HIGH, "Customer Success",
-                    "Protect key accounts", "$0", deadline(1), "immediate",
+                    "Protect key accounts", "Staff time only", deadline(1), "immediate",
                 )
             )
-        # Short-term: the best mitigation scenario (highest reduction that isn't 'none').
+        # Short-term: the option with the highest risk reduction ON FILE (never
+        # 'none'); with no reduction on file there is no basis to pick one.
         best = max(
-            (s for s in scenarios.values() if s["id"] != "none"),
+            (s for s in scenarios.values()
+             if s["id"] != "none" and re.fullmatch(r"\d+%", str(s.get("risk_reduction", "")))),
             key=lambda s: int(s["risk_reduction"].rstrip("%")),
             default=None,
         )
@@ -115,7 +138,8 @@ class RecommendationService:
             Recommendation(
                 "Qualify alternate supplier & raise safety stock",
                 Severity.MEDIUM, "Operations",
-                "Structural resilience", scenarios["inventory"]["cost"],
+                "Structural resilience",
+                scenarios.get("inventory", {}).get("cost", NOT_ON_FILE),
                 deadline(21), "long_term",
             )
         )

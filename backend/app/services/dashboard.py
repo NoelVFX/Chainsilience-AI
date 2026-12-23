@@ -95,7 +95,7 @@ class DashboardService:
                 "value": NOT_ON_FILE,
                 "sub": "add monthly_revenue and dependency_share to your CSV",
             }
-        sub = across
+        sub = f"monthly revenue exposed, {across}"
         if missing:
             sub = f"{missing} disruption{'s' if missing != 1 else ''} without revenue on file"
         return {

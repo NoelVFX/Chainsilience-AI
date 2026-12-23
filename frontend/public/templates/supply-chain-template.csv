@@ -1,11 +1,11 @@
-key,type,name,country,dependency_share,alt_suppliers,coverage_days,monthly_revenue,supplies,requires,produces,delivers_to
-sup_wafer_co,supplier,Example Wafer Co,Japan,0.15,2,,,cmp_wafer,,,
-sup_chip_fab,supplier,Example Chip Fab,Taiwan,0.55,0,,,cmp_mcu,,,
-sup_sensor_works,supplier,Example Sensor Works,Germany,0.20,1,,,cmp_sensor,,,
-cmp_wafer,component,Silicon Wafer,Japan,,,30,,,,,
-cmp_mcu,component,Microcontroller,Taiwan,,,12,,,,,
-cmp_sensor,component,Pressure Sensor,Germany,,,20,,,,,
-prd_monitor,product,Patient Monitor,USA,,,,8000000,,cmp_wafer;cmp_mcu;cmp_sensor,,
-prd_pump,product,Infusion Pump,USA,,,,4000000,,cmp_mcu;cmp_sensor,,
-fac_main,factory,Main Assembly Plant,USA,,,,,,,prd_monitor;prd_pump,cus_hospitals
-cus_hospitals,customer,Hospital Orders,USA,,,,,,,,
+key,type,name,country,dependency_share,alt_suppliers,coverage_days,monthly_revenue,switch_cost,switch_lead_days,unit_cost,daily_usage,restock_lead_days,air_freight_cost_per_day,air_freight_lead_days,supplies,requires,produces,delivers_to
+sup_wafer_co,supplier,Example Wafer Co,Japan,0.15,2,,,90000,21,,,,,,cmp_wafer,,,
+sup_chip_fab,supplier,Example Chip Fab,Taiwan,0.55,0,,,,,,,,,,cmp_mcu,,,
+sup_sensor_works,supplier,Example Sensor Works,Germany,0.20,1,,,60000,28,,,,,,cmp_sensor,,,
+cmp_wafer,component,Silicon Wafer,Japan,,,30,,,,38,400,14,1200,3,,,,
+cmp_mcu,component,Microcontroller,Taiwan,,,12,,,,4.5,2000,10,3000,3,,,,
+cmp_sensor,component,Pressure Sensor,Germany,,,20,,,,12,800,12,1500,2,,,,
+prd_monitor,product,Patient Monitor,USA,,,,8000000,,,,,,,,,cmp_wafer;cmp_mcu;cmp_sensor,,
+prd_pump,product,Infusion Pump,USA,,,,4000000,,,,,,,,,cmp_mcu;cmp_sensor,,
+fac_main,factory,Main Assembly Plant,USA,,,,,,,,,,,,,,prd_monitor;prd_pump,cus_hospitals
+cus_hospitals,customer,Hospital Orders,USA,,,,,,,,,,,,,,,

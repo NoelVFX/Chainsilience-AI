@@ -2,7 +2,6 @@
 mitigation feedback loop (completing a mitigation reduces the linked risk)."""
 from __future__ import annotations
 
-import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm.attributes import flag_modified
@@ -20,7 +19,6 @@ from app.schemas.domain import (
     ActionColumn,
     MoveActionRequest,
 )
-from app.services.impact import NOT_ON_FILE
 from app.services.risk_scoring import RiskScoringService
 
 logger = get_logger(__name__)
@@ -71,22 +69,73 @@ def board(
     )
 
 
+# Facts that come from the company's own data. Completing an action changes
+# them only if the company's data changed (e.g. an updated CSV with more stock
+# or a newly qualified alternate), never by an assumed percentage.
+_DATA_FACTORS = ("Supplier Dependency", "Inventory Coverage", "Alternative Suppliers")
+_DATA_TILES = ("Inventory Coverage", "Revenue at Risk", "Affected Products",
+               "Affected Customers", "Production Delay", "Recovery Time")
+
+
+def _rescore_from_current_data(session: Session, risk) -> tuple[int, int] | None:
+    """Re-score ``risk`` from the company's current twin and the original
+    event. Returns (old_score, new_score), or None when the event or supplier
+    can't be found or none of the company's data behind the risk changed."""
+    from app.models.entities import Event
+    from app.repositories import TwinRepository
+    from app.services.digital_twin import DigitalTwinService
+    from app.services.impact import ImpactService
+    from app.services.matching import Match
+
+    event = session.get(Event, risk.event_id) if risk.event_id else None
+    graph = DigitalTwinService(TwinRepository(session)).build_graph(risk.company_id)
+    supplier = next(
+        (n for n in graph.nodes.values()
+         if n.type.value == "supplier" and n.name.lower() == (risk.supplier or "").lower()),
+        None,
+    )
+    if event is None or supplier is None:
+        return None
+
+    match = Match(supplier, 1.0, graph.cascade(supplier.key))
+    impact_svc = ImpactService()
+    result = RiskScoringService().score(
+        event, supplier, coverage_days=impact_svc._coverage_days(match, graph)
+    )
+    tiles, revenue = impact_svc.predict(
+        match, graph, result.score, duration_days=event.duration_days
+    )
+
+    def data_view(factors, impact):
+        f = {x.get("label"): x.get("value") for x in factors or []}
+        t = {x.get("label"): x.get("value") for x in impact or []}
+        return ([f.get(k) for k in _DATA_FACTORS], [t.get(k) for k in _DATA_TILES])
+
+    if data_view(result.factors, tiles) == data_view(risk.factors, risk.impact):
+        return None
+
+    old_score = risk.score
+    risk.score, risk.severity, risk.confidence = result.score, result.severity, result.confidence
+    risk.factors, risk.impact, risk.revenue_at_risk = result.factors, tiles, revenue
+    risk.scenarios = []  # options are rebuilt from the new figures
+    for column in ("factors", "impact", "scenarios"):
+        flag_modified(risk, column)
+    return old_score, risk.score
+
+
 def _apply_mitigation_effect(
     session: Session,
     action: Action,
     *,
     apply_core_metrics: bool = True,
 ) -> None:
-    """Reduce the linked risk's metrics when a mitigation completes.
+    """Record a completed mitigation on its risk and re-check the risk against
+    the company's current data.
 
-    The reduction comes from the action's own estimated benefit (e.g.
-    "64% risk reduction"); actions without a quantified benefit apply a modest
-    5% improvement (any completed mitigation helps a little). Severity is
-    re-banded from the new score, and the change is noted in the reasoning so
-    the AI narrative stays consistent with the numbers.
-
-    Also updates impact tiles and factors so Monte Carlo reflects the improved
-    situation (lower stoppage probability on next risk detail view).
+    No reduction is assumed: the risk's figures change only if the data behind
+    them changed (for example an updated supply chain CSV with more inventory
+    coverage or a qualified alternate supplier). The note in the reasoning says
+    which happened. ``apply_core_metrics=False`` only records the action.
     """
     if not action.risk_id:
         return
@@ -94,147 +143,29 @@ def _apply_mitigation_effect(
     if not risk:
         return
 
-    m = re.search(r"(\d{1,3})\s*%", action.estimated_benefit or "")
-    pct = min(95, int(m.group(1))) / 100 if m else 0.05
-    strategy = (action.title or "").lower()
-    is_inventory_buffer = "inventory" in strategy or "buffer" in strategy
-    # A completed inventory-buffer action is specifically intended to bridge a
-    # disruption horizon, so it creates materially more effective runway than a
-    # generic mitigation. Other strategies retain the conservative baseline.
-    coverage_multiplier = 1 + pct * (2.5 if is_inventory_buffer else 0.5)
-    recovery_multiplier = 1 - pct * (0.5 if is_inventory_buffer else 0.7)
-    delay_multiplier = 1 - pct * (1.0 if is_inventory_buffer else 0.8)
-
-    old_score, old_rev = risk.score, risk.revenue_at_risk
-    if apply_core_metrics:
-        risk.score = max(0, round(risk.score * (1 - pct)))
-        risk.revenue_at_risk = max(0.0, risk.revenue_at_risk * (1 - pct))
-        risk.severity = RiskScoringService._band(risk.score)
-
-    # --- Update impact tiles to reflect mitigation ---
-    # Inventory Coverage: mitigation buys time → effective coverage increases
-    # Recovery Time: mitigation accelerates recovery → weeks decrease
-    # Production Delay: mitigation reduces delay → days decrease
-    # Affected Products/Customers: mitigation contains spread → may decrease
-    impact = risk.impact or []
-    for tile in impact:
-        label = tile.get("label", "")
-        val = tile.get("value", "")
-        if "Inventory Coverage" in label:
-            # Extract days, increase by mitigation factor
-            m2 = re.search(r"(\d+(?:\.\d+)?)", val)
-            if m2:
-                days = float(m2.group(1))
-                # Mitigation improves effective coverage. Inventory buffers are
-                # deliberately sized to cover the disruption horizon, not just
-                # add a small percentage to the existing runway.
-                new_days = round(days * coverage_multiplier)
-                tile["value"] = f"{new_days} days"
-        elif "Recovery Time" in label:
-            m2 = re.search(r"(\d+(?:\.\d+)?)", val)
-            if m2:
-                weeks = float(m2.group(1))
-                new_weeks = max(1, round(weeks * recovery_multiplier))
-                tile["value"] = f"{new_weeks} weeks"
-        elif "Production Delay" in label:
-            m2 = re.search(r"(\d+(?:\.\d+)?)", val)
-            if m2:
-                days = float(m2.group(1))
-                new_days = max(1, round(days * delay_multiplier))
-                # Keep range format if present
-                if "–" in val or "-" in val:
-                    m3 = re.search(r"(\d+)\D+(\d+)", val)
-                    if m3:
-                        low, high = int(m3.group(1)), int(m3.group(2))
-                        new_low = max(1, round(low * delay_multiplier))
-                        new_high = max(new_low, round(high * delay_multiplier))
-                        tile["value"] = f"{new_low}–{new_high} days"
-                    else:
-                        tile["value"] = f"{new_days} days"
-                else:
-                    tile["value"] = f"{new_days} days"
-        elif "Affected Products" in label:
-            m2 = re.search(r"(\d+)", val)
-            if m2:
-                prods = int(m2.group(1))
-                new_prods = max(1, round(prods * (1 - pct * 0.5)))
-                tile["value"] = str(new_prods)
-        elif "Affected Customers" in label:
-            m2 = re.search(r"(\d+)", val)
-            if m2:
-                custs = int(m2.group(1))
-                new_custs = max(1, round(custs * (1 - pct * 0.5)))
-                tile["value"] = str(new_custs)
-        elif "Revenue at Risk" in label and val != NOT_ON_FILE:
-            # Already updated via risk.revenue_at_risk; keep tile in sync. An
-            # unknown revenue stays "Not on file" rather than turning into $0.
-            from app.services.dashboard import _fmt_money
-            tile["value"] = _fmt_money(risk.revenue_at_risk)
-
-    # --- Update the risk-score breakdown to reflect mitigation ---
-    # Factors are risk contributions (higher means greater exposure), not raw
-    # supplier counts. Keep the event's inherent severity mostly intact, while
-    # reducing the controllable operational exposures. This makes the persisted
-    # score breakdown agree with the improved score, impact tiles, and the next
-    # Monte Carlo run shown on the Risk Detail screen.
-    factors = risk.factors or []
-    for f in factors:
-        label = f.get("label", "")
-        current = float(f.get("value", 0) or 0)
-        if "Event Severity" in label:
-            f["value"] = max(0, round(current * (1 - pct)))
-        if "Alternative Suppliers" in label:
-            # This is an exposure contribution: switching/qualifying alternates
-            # must lower it, rather than treating the 0-100 value as a count.
-            if "switch" in strategy:
-                f["value"] = max(0, round(current * (1 - pct * 1.20)))
-            else:
-                f["value"] = max(0, round(current * (1 - pct)))
-        elif "Inventory Coverage" in label:
-            # Recalculate from the increased effective coverage, then apply the
-            # mitigation residual because the coverage is no longer exposed to
-            # the same unmitigated disruption path.
-            for tile in impact:
-                if "Inventory Coverage" in tile.get("label", ""):
-                    m2 = re.search(r"(\d+(?:\.\d+)?)", tile.get("value", ""))
-                    if m2:
-                        days = float(m2.group(1))
-                        # Factor: less coverage = higher risk contribution (0-100)
-                        coverage_risk = max(0, 100 - min(days, 60) * 100 / 60)
-                        f["value"] = round(coverage_risk * (1 - pct))
-                    break
-        elif "Supplier Dependency" in label:
-            # Mitigation reduces effective dependency
-            f["value"] = max(0, round(current * (1 - pct)))
-        elif "Geographic Exposure" in label:
-            # The event remains geographic, but diversified routing/sourcing
-            # reduces the share still exposed to it.
-            f["value"] = max(0, round(current * (1 - pct)))
-
-    risk.factors = factors
-    risk.impact = impact
     applied_action_ids = list(risk.mitigation_action_ids or [])
     if action.id is not None and action.id not in applied_action_ids:
         applied_action_ids.append(action.id)
     risk.mitigation_action_ids = applied_action_ids
 
-    # JSON columns are mutated in place above; SQLAlchemy does not track that, so
-    # explicitly flag them dirty or the tile/factor changes are never persisted.
-    flag_modified(risk, "impact")
-    flag_modified(risk, "factors")
-
     if apply_core_metrics:
-        note = (
-            f" [Mitigation completed: “{action.title}” — risk reduced by "
-            f"{int(pct * 100)}% (score {old_score}→{risk.score})]"
-        )
+        change = _rescore_from_current_data(session, risk)
+        if change:
+            note = (
+                f" [Mitigation completed: “{action.title}”. Re-checked against your "
+                f"current supply-chain data: score {change[0]}→{change[1]}.]"
+            )
+        else:
+            note = (
+                f" [Mitigation completed: “{action.title}”. Your supply-chain data "
+                "behind this risk hasn't changed, so its figures are unchanged; "
+                "upload an updated CSV (e.g. new coverage_days or alt_suppliers) "
+                "to reflect the mitigation.]"
+            )
         risk.reasoning = (risk.reasoning or "") + note
     session.add(risk)
     session.commit()
-    logger.info(
-        "Mitigation %s completed: risk %s score %s->%s, revenue %.0f->%.0f",
-        action.id, risk.id, old_score, risk.score, old_rev, risk.revenue_at_risk,
-    )
+    logger.info("Mitigation %s completed for risk %s (score %s).", action.id, risk.id, risk.score)
 
 
 @router.patch("/{action_id}", response_model=ActionCard)

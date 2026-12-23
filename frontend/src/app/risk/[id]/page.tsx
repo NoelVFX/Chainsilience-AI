@@ -116,12 +116,22 @@ export default function RiskDetailPage() {
                   <div key={f.label} className="mb-3">
                     <div className="mb-[7px] flex justify-between gap-2.5 text-[12.5px] text-muted">
                       <span>{f.label}</span>
-                      <span className="font-semibold text-text">{f.value}</span>
+                      {f.value === null ? (
+                        <span className="font-semibold text-muted">Not on file</span>
+                      ) : (
+                        <span className="font-semibold text-text">{f.value}</span>
+                      )}
                     </div>
-                    <AnimatedBar
-                      pct={f.value}
-                      gradient="linear-gradient(90deg,#5b8def,#5b8def)"
-                    />
+                    {f.value === null ? (
+                      <div className="text-[11.5px] text-muted">
+                        Left out of the score. Add it to your supply chain CSV.
+                      </div>
+                    ) : (
+                      <AnimatedBar
+                        pct={f.value}
+                        gradient="linear-gradient(90deg,#5b8def,#5b8def)"
+                      />
+                    )}
                   </div>
                 ))}
               </div>

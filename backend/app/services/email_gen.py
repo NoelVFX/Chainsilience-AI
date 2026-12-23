@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from app.models.entities import Risk
 from app.services.ai.adapter import ai_client
+from app.services.impact import NOT_ON_FILE, revenue_on_file
 
 _TEMPLATES = {
     "customer": (
@@ -29,8 +30,8 @@ _TEMPLATES = {
     ),
     "executive": (
         "Executive brief: {title}",
-        "Summary: {title} presents a {severity} risk (score {score}/100) with an "
-        "estimated ${revenue} in revenue exposure. Recommended immediate action is "
+        "Summary: {title} presents a {severity} risk (score {score}/100); "
+        "{revenue_phrase}. Recommended immediate action is "
         "customer notification, with a supplier switch as the highest-impact "
         "mitigation. Detailed scenarios are available in the platform.\n\n"
         "— Chainsilience AI",
@@ -53,7 +54,17 @@ class EmailService:
             "title": risk.title,
             "severity": risk.severity.value,
             "score": risk.score,
-            "revenue": f"{risk.revenue_at_risk:,.0f}",
+            # Only a figure computed from the company's own data; otherwise
+            # say it is not on file rather than quoting $0.
+            "revenue_at_risk": (
+                f"${risk.revenue_at_risk:,.0f}" if revenue_on_file(risk) and risk.revenue_at_risk
+                else NOT_ON_FILE
+            ),
+            "revenue_phrase": (
+                f"estimated revenue exposure is ${risk.revenue_at_risk:,.0f}"
+                if revenue_on_file(risk) and risk.revenue_at_risk
+                else "revenue exposure is not on file"
+            ),
             "product": product,
         }
 

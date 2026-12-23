@@ -32,7 +32,7 @@ from app.services.agents.relevance import RelevanceAgent, build_profile
 from app.services.agents.verifier import VerifierAgent
 from app.services.digital_twin import DigitalTwinService
 from app.services.event_extraction import EventExtractionService
-from app.services.impact import ImpactService, _fmt_money
+from app.services.impact import ImpactService
 from app.services.matching import MatchingService
 from app.services.recommendations import RecommendationService
 from app.services.risk_scoring import RiskScoringService
@@ -127,7 +127,9 @@ class IntelligencePipeline:
 
         coverage = self.impact._coverage_days(match, graph)
         result = self.scorer.score(event, match.supplier, coverage_days=coverage)
-        impact_tiles, revenue = self.impact.predict(match, graph, result.score)
+        impact_tiles, revenue = self.impact.predict(
+            match, graph, result.score, duration_days=event.duration_days
+        )
         chain = self._build_chain(event, match, graph)
 
         score = result.score
@@ -187,7 +189,6 @@ class IntelligencePipeline:
         if not data:
             return score, severity, confidence, revenue, factors, impact_tiles
 
-        baseline_revenue = revenue
         baseline_labels = {f["label"] for f in factors}
         try:
             if "score" in data:
@@ -196,31 +197,28 @@ class IntelligencePipeline:
                 severity = Severity(str(data["severity"]).lower())
             if "confidence" in data:
                 confidence = max(0.0, min(1.0, float(data["confidence"])))
-            if "revenue_at_risk" in data and baseline_revenue:
-                rev = float(data["revenue_at_risk"])
-                # Refine only within 0.5x–2x of the figure computed from the
-                # company's own revenue. With no revenue on file there is no
-                # baseline, and the model is not allowed to invent one.
-                if baseline_revenue * 0.5 <= rev <= baseline_revenue * 2:
-                    revenue = rev
+            # Revenue at risk is computed from the company's own revenue and
+            # dependency share; the model may not adjust it.
             if isinstance(data.get("factors"), list) and data["factors"]:
                 # Only the known factors, by their exact labels: downstream code
                 # (scenarios, Monte Carlo) reads these by name.
                 ai_values = {
                     str(f["label"]): max(0, min(100, int(f["value"])))
-                    for f in data["factors"] if "label" in f and "value" in f
+                    for f in data["factors"]
+                    if "label" in f and isinstance(f.get("value"), (int, float))
                 }
+                # The model may adjust only the judgment factors (how severe
+                # the event is, how exposed the geography is). Factors computed
+                # from the company's data stay as computed, and one that is not
+                # on file stays not on file.
+                judgment = {"Event Severity", "Geographic Exposure"}
                 factors = [
-                    {"label": f["label"], "value": ai_values.get(f["label"], f["value"])}
+                    {"label": f["label"],
+                     "value": ai_values.get(f["label"], f["value"])
+                     if f["label"] in judgment and f["value"] is not None else f["value"]}
                     for f in factors if f["label"] in baseline_labels
                 ]
-            # Impact tiles stay deterministic (they come from the company's own
-            # twin data); only the revenue tile follows the final revenue.
-            impact_tiles = [
-                {**t, "value": _fmt_money(revenue)}
-                if t["label"] == "Revenue at Risk" and baseline_revenue else t
-                for t in impact_tiles
-            ]
+            # Impact tiles stay as computed from the company's own twin data.
             logger.info("AI risk assessment applied (provider=%s).", ai_client.provider)
         except (ValueError, KeyError, TypeError) as exc:
             logger.info("AI assessment invalid (%s); keeping deterministic.", exc)

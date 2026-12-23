@@ -48,7 +48,8 @@ export interface DashboardResponse {
 
 export interface Factor {
   label: string;
-  value: number;
+  /** null = not on file: the company hasn't given this data, so it is left out of the score. */
+  value: number | null;
 }
 
 export interface ImpactTile {
@@ -80,6 +81,8 @@ export interface ScenarioTile {
   cost: string;
   recovery: string;
   financial: string;
+  /** What the company's own data says about this option. */
+  rationale?: string;
   score: number;
   rank: number;
 }
@@ -89,6 +92,8 @@ export interface ScenarioResponse {
   risk_title: string;
   scenarios: ScenarioTile[];
   priority: string;
+  /** False when the figures needed to compare the options aren't on file. */
+  ranked?: boolean;
 }
 
 export interface ActionCard {

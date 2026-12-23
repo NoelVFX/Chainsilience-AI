@@ -52,8 +52,15 @@ def revenue_label(risk) -> str:
 
 
 class ImpactService:
-    def predict(self, match: Match, graph: TwinGraph, score: int) -> tuple[list[dict], float]:
-        """Return (impact_tiles, revenue_at_risk). Revenue is 0 when unknown."""
+    def predict(
+        self, match: Match, graph: TwinGraph, score: int, duration_days: int | None = None
+    ) -> tuple[list[dict], float]:
+        """Return (impact_tiles, revenue_at_risk). Revenue is 0 when unknown.
+
+        Every tile is either computed from the company's own data (and, for
+        timing, the duration the news article states) or reads "Not on file".
+        Nothing is estimated from the risk score.
+        """
         supplier = match.supplier
         coverage = self._coverage_days(match, graph)
         products = self._affected_products(match, graph)
@@ -62,20 +69,28 @@ class ImpactService:
         monthly_revenue = sum(r for r in revenues if r)
         dep = _num(supplier.attributes.get("dependency_share"))
         if monthly_revenue and dep is not None:
-            # Revenue at risk scales with dependency and the risk score.
-            revenue_at_risk = monthly_revenue * dep * (score / 100)
+            # The monthly revenue of the affected products that depends on
+            # this supplier: both numbers are the company's own. (No loss rate
+            # is applied: how much of it is actually lost depends on how long
+            # the disruption outlasts the stock, which the scenarios compute
+            # only when those facts are on file.)
+            revenue_at_risk = monthly_revenue * dep
             revenue_tile = _fmt_money(revenue_at_risk)
         else:
             revenue_at_risk = 0.0
             revenue_tile = NOT_ON_FILE
 
-        if coverage is not None:
-            delay_low = max(3, int(coverage) // 2)
-            delay_tile = f"{delay_low}–{delay_low + 3} days"
-            coverage_tile = f"{int(coverage)} days"
+        coverage_tile = f"{int(coverage)} days" if coverage is not None else NOT_ON_FILE
+        # Timing needs the disruption's length, which only the article can
+        # give: the stock runs out after `coverage` days, so production stops
+        # for whatever is left of the disruption.
+        duration = duration_days if duration_days and duration_days > 0 else None
+        recovery_tile = f"{duration} days (per the article)" if duration else NOT_ON_FILE
+        if duration is not None and coverage is not None:
+            delay_days = max(0, duration - int(coverage))
+            delay_tile = "None: stock covers it" if delay_days == 0 else f"{delay_days} days"
         else:
-            delay_tile = coverage_tile = NOT_ON_FILE
-        recovery_weeks = max(2, round(score / 16))
+            delay_tile = NOT_ON_FILE
 
         customers = [
             c for c in graph.nodes.values()
@@ -88,7 +103,7 @@ class ImpactService:
             {"label": "Revenue at Risk", "value": revenue_tile},
             {"label": "Affected Products", "value": str(len(products)) if products else NOT_ON_FILE},
             {"label": "Affected Customers", "value": str(len(customers)) if customers else NOT_ON_FILE},
-            {"label": "Recovery Time", "value": f"{recovery_weeks} weeks"},
+            {"label": "Recovery Time", "value": recovery_tile},
         ]
         return tiles, revenue_at_risk
 

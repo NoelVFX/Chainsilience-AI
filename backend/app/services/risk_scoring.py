@@ -49,28 +49,32 @@ class RiskScoringService:
         dep = _num(attrs.get("dependency_share"))
         alt = _num(attrs.get("alt_suppliers"))
 
-        # A factor the company hasn't given us data for sits at a neutral 50
-        # instead of a guess; confidence drops for every one that's missing.
+        # A factor the company hasn't given us data for is NOT ON FILE (None):
+        # it is left out of the score rather than filled with a stand-in value,
+        # the remaining weights are rescaled, and confidence drops for each gap.
         missing = sum(v is None for v in (dep, alt, coverage_days))
-        factors = {
+        factors: dict[str, int | None] = {
             "Event Severity": _SEVERITY_WEIGHT[event.severity],
-            "Supplier Dependency": round(dep * 100) if dep is not None else 50,
+            "Supplier Dependency": round(dep * 100) if dep is not None else None,
             # Less coverage => higher risk contribution.
             "Inventory Coverage": (
                 max(0, 100 - min(coverage_days, 60) * 100 // 60)
-                if coverage_days is not None else 50
+                if coverage_days is not None else None
             ),
             # More alternates => lower risk contribution.
-            "Alternative Suppliers": max(10, 100 - int(alt) * 30) if alt is not None else 50,
+            "Alternative Suppliers": max(10, 100 - int(alt) * 30) if alt is not None else None,
             "Geographic Exposure": 76 if canonical(event.country or "") in {"Taiwan", "China"} else 50,
         }
 
-        composite = sum(factors[k] * w for k, w in _FACTOR_WEIGHTS.items())
+        known = {k: w for k, w in _FACTOR_WEIGHTS.items() if factors[k] is not None}
+        composite = sum(factors[k] * w for k, w in known.items()) / sum(known.values())
         score = int(round(composite))
         severity = self._band(score)
         confidence = round(max(0.3, min(0.95, 0.55 + event.confidence * 0.4) - 0.1 * missing), 2)
 
-        factor_list = [{"label": k, "value": int(v)} for k, v in factors.items()]
+        factor_list = [
+            {"label": k, "value": int(v) if v is not None else None} for k, v in factors.items()
+        ]
         return ScoreResult(score=score, severity=severity, confidence=confidence, factors=factor_list)
 
     @staticmethod

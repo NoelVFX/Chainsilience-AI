@@ -14,6 +14,7 @@ from app.schemas.domain import (
     ScenarioResponse,
     ScenarioTile,
 )
+from app.services.impact import NOT_ON_FILE
 from app.services.mitigation_scoring import MitigationScorer
 from app.services.recommendations import RecommendationService
 from app.services.scenario import ScenarioService
@@ -94,6 +95,7 @@ def simulate(
         risk_title=risk.headline or risk.title,
         scenarios=[ScenarioTile(**s) for s in ranked],
         priority=priority,
+        ranked=MitigationScorer.comparable(scenarios),
     )
 
 
@@ -173,7 +175,11 @@ def approve(
             # and stays correct as the risk is re-scored over time.
             priority=risk.severity,
             status=ActionStatus.APPROVED,
-            estimated_benefit=f"{scenario['risk_reduction']} risk reduction",
+            estimated_benefit=(
+                f"{scenario['risk_reduction']} risk reduction"
+                if scenario["risk_reduction"] != NOT_ON_FILE
+                else "Risk reduction not on file"
+            ),
             estimated_cost=scenario["cost"],
             department="Procurement",
         )

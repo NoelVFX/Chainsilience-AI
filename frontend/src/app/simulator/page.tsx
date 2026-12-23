@@ -19,6 +19,8 @@ export default function SimulatorPage() {
   );
 }
 
+const NOT_ON_FILE = "Not on file";
+
 const PRIORITIES = [
   { id: "balanced", label: "Balanced" },
   { id: "risk", label: "Most Reduced Risk" },
@@ -73,6 +75,7 @@ function SimulatorInner() {
 
   const selected: ScenarioTile =
     data.scenarios.find((s) => s.id === selectedId) ?? data.scenarios[0];
+  const ranked = data.ranked !== false;
 
   async function handleApprove() {
     setNotice(null);
@@ -105,8 +108,8 @@ function SimulatorInner() {
 
       {/* Priority selector — re-ranks options by the multi-objective U(a) score */}
       <div className="mb-5 flex flex-wrap items-center gap-2">
-        <span className="mr-1 text-[12px] font-semibold text-muted">Prioritise:</span>
-        {PRIORITIES.map((p) => {
+        {ranked && <span className="mr-1 text-[12px] font-semibold text-muted">Prioritise:</span>}
+        {ranked && PRIORITIES.map((p) => {
           const active = priority === p.id;
           return (
             <button
@@ -150,6 +153,7 @@ function SimulatorInner() {
                 }}
               >
                 {/* rank badge (#1 = best fit for the chosen priority) */}
+                {ranked && s.rank > 0 && (
                 <span
                   className="absolute right-2.5 top-2.5 flex h-[22px] min-w-[22px] items-center justify-center rounded-md px-1.5 text-[11px] font-bold"
                   style={{
@@ -160,9 +164,18 @@ function SimulatorInner() {
                 >
                   #{s.rank}
                 </span>
+                )}
                 <div className="pr-7 text-sm font-bold text-text">{s.name}</div>
                 <div className="mt-2 text-xs text-muted">Risk reduction</div>
-                <div className="text-lg font-extrabold text-cyan">{s.risk_reduction}</div>
+                <div className={`text-lg font-extrabold ${s.risk_reduction === NOT_ON_FILE ? "text-muted" : "text-cyan"}`}>
+                  {s.risk_reduction}
+                </div>
+                {ranked && s.rank === 0 && (
+                  <div className="mt-2.5 text-[10.5px] font-semibold text-muted">
+                    Not ranked: figures not on file
+                  </div>
+                )}
+                {ranked && s.rank > 0 && (
                 <div className="mt-2.5 flex items-center gap-1.5">
                   <div className="h-1 flex-1 overflow-hidden rounded-full bg-inset">
                     <div
@@ -175,17 +188,27 @@ function SimulatorInner() {
                   </div>
                   <span className="text-[10.5px] font-semibold text-muted">{s.score}</span>
                 </div>
+                )}
               </button>
             </StaggerItem>
           );
         })}
       </Stagger>
 
-      <p className="mb-6 -mt-2 text-[11px] text-muted/70">
-        Options ranked by a deterministic multi-objective score U(a) = βS·ServiceRecovery
-        + βF·NetFinancialImpact + βR·ReducedRisk, with the
-        chosen priority weighted highest. #1 (green) is the best fit.
-      </p>
+      {ranked ? (
+        <p className="mb-6 -mt-2 text-[11px] text-muted/70">
+          Options ranked by a deterministic multi-objective score U(a) = βS·ServiceRecovery
+          + βF·NetFinancialImpact + βR·ReducedRisk, with the
+          chosen priority weighted highest. #1 (green) is the best fit. Options whose
+          figures aren&apos;t all in your data are listed last, unranked.
+        </p>
+      ) : (
+        <p className="mb-6 -mt-2 text-[12px] text-muted">
+          These options aren&apos;t ranked: their costs and effects aren&apos;t in your data, so
+          any ranking would be a guess. Add the mitigation columns (switch_cost, unit_cost,
+          daily_usage, …) to your supply chain CSV to price them.
+        </p>
+      )}
 
       {/* Comparison panel — re-animates when the selected scenario changes */}
       <FadeUp key={selected.id} y={10} delay={0.05} className="card p-6">
@@ -196,6 +219,9 @@ function SimulatorInner() {
           <StatTile label="Recovery Time" value={selected.recovery} color="#e7ecf5" />
           <StatTile label="Net Financial Impact" value={selected.financial} color="#f87171" />
         </div>
+        {selected.rationale && (
+          <p className="mb-5 max-w-[70ch] text-[13px] leading-[1.65] text-muted">{selected.rationale}</p>
+        )}
         <button
           onClick={handleApprove}
           disabled={approve.isPending}
@@ -224,7 +250,7 @@ function StatTile({ label, value, color }: { label: string; value: string; color
   return (
     <div className="rounded-[10px] bg-inset p-3.5">
       <div className="text-[11.5px] font-semibold text-muted">{label}</div>
-      <div className="mt-1 text-xl font-extrabold" style={{ color }}>
+      <div className="mt-1 text-xl font-extrabold" style={{ color: value === NOT_ON_FILE ? "#8b98b3" : color }}>
         {value}
       </div>
     </div>

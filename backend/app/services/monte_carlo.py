@@ -89,13 +89,14 @@ class MonteCarloService:
         supplier_attrs: dict | None = None,
         coverage_hint: float | None = None,
         event_type: str | None = None,
-    ) -> MonteCarloInputs:
-        """Build simulation inputs, preferring the most specific data available:
-        stored impact tiles/factors → the Digital Twin → the risk's own score,
-        modulated by the disruption's event type.
+    ) -> MonteCarloInputs | None:
+        """Build simulation inputs, or None when the company data the
+        simulation needs (inventory coverage, alternate-supplier count) is not
+        on file. Disruption length uses the duration the article states when
+        there is one; otherwise it is the uncertain quantity the simulation
+        samples, centred on the event's severity and type.
         """
         tiles = {t.get("label", ""): t.get("value", "") for t in (risk.impact or [])}
-        factors = {f.get("label", ""): f.get("value", 0) for f in (risk.factors or [])}
         attrs = supplier_attrs or {}
         score = max(0, min(100, int(risk.score or 0)))
         dur_mult, hard_stop = _EVENT_PROFILE.get((event_type or "").lower(), (1.0, 0.9))
@@ -111,11 +112,13 @@ class MonteCarloService:
             # Severity + event type drive how long the disruption lasts.
             recovery = (7.0 + (score / 100.0) * 49.0) * dur_mult
 
-        # --- inventory runway ------------------------------------------------
+        # --- inventory runway (company data; required) -----------------------
         cov_raw = tiles.get("Inventory Coverage") or tiles.get("Inventory Depletion") or ""
         coverage = _num(cov_raw) if "day" in cov_raw.lower() else None
         if coverage is None:
-            coverage = coverage_hint if coverage_hint is not None else 21.0
+            coverage = coverage_hint
+        if coverage is None:
+            return None  # not on file: no runway to simulate against
 
         # --- production delay already observed -------------------------------
         delay_raw = tiles.get("Production Delay", "")
@@ -123,18 +126,13 @@ class MonteCarloService:
         if delay is None:
             delay = max(2.0, recovery * 0.25)
 
-        # --- alternate supplier availability ---------------------------------
-        if attrs.get("alt_suppliers") is not None:
-            # Real twin data: each qualified alternate materially improves odds.
-            alt_availability = 0.05 + min(0.85, float(attrs["alt_suppliers"]) * 0.30)
-        elif isinstance(factors.get("Alternative Suppliers"), (int, float)):
-            # Risk-factor values are exposure contributions: higher means fewer
-            # usable alternatives and therefore *lower* availability. Convert
-            # that risk contribution back into a probability for the simulator.
-            alt_availability = 1.0 - float(factors["Alternative Suppliers"]) / 100.0
-        else:
-            # Last resort: a more severe risk implies fewer usable alternates.
-            alt_availability = max(0.05, 1.0 - score / 100.0)
+        # --- alternate supplier availability (company data; required) ---------
+        # Only the twin's own count is used: risk-factor values are exposure
+        # scores, not data, and guessing alternates from the score would put a
+        # made-up number into the simulation.
+        if attrs.get("alt_suppliers") is None:
+            return None
+        alt_availability = 0.05 + min(0.85, float(attrs["alt_suppliers"]) * 0.30)
 
         return MonteCarloInputs(
             coverage_days=coverage,
@@ -183,5 +181,9 @@ class MonteCarloService:
         iterations: int = DEFAULT_ITERATIONS,
     ) -> dict:
         params = self.inputs_from_risk(risk, supplier_attrs, coverage_hint, event_type)
+        if params is None:
+            from app.services.impact import NOT_ON_FILE
+
+            return {"label": "Production Stoppage", "value": NOT_ON_FILE}
         prob = self.stoppage_probability(params, iterations=iterations, seed=(risk.id or 0) + 7)
         return {"label": "Production Stoppage", "value": f"{round(prob * 100)}%"}

@@ -115,10 +115,15 @@ class EventExtractionService:
         etype, severity = _classify(text)
         country = _detect_country(text)
         confidence = 0.7
+        duration_days = 0  # 0 = the article doesn't say how long it lasts
 
         # Upgrade with the LLM when configured; merge over the rule-based base.
         llm = ai_client.extract_event(news.title, news.body)
         if llm:
+            try:
+                duration_days = max(0, min(365, int(float(llm.get("duration_days") or 0))))
+            except (TypeError, ValueError):
+                duration_days = 0
             from app.core.geography import canonical
 
             etype = llm.get("type", etype)
@@ -138,5 +143,6 @@ class EventExtractionService:
             location=country,
             severity=severity,
             confidence=confidence,
+            duration_days=duration_days,
             summary=ai_client.summarize(news.title, news.body),
         )

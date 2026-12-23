@@ -122,3 +122,17 @@ def test_profile_save_before_upload_leaves_twin_alone(session, company):
     _upload(session, company.id, CSV_A)
     rebuild_company(_profile(company, has_csv=True), BackgroundTasks(), company.id, session)
     assert _keys(session, company.id) == {"sup_a", "cmp_wafer", "prd_x"}
+
+
+def test_template_upload_stores_the_mitigation_figures(session, company):
+    from pathlib import Path
+
+    template = Path(__file__).resolve().parents[2] / "frontend/public/templates/supply-chain-template.csv"
+    res = _upload(session, company.id, template.read_text(encoding="utf-8"))
+    assert res["created"] == 10 and res["problems"] == []
+    nodes = {n.key: n.attributes for n in session.exec(select(Node).where(Node.company_id == company.id))}
+    assert nodes["sup_wafer_co"]["switch_cost"] == 90000
+    assert nodes["sup_wafer_co"]["switch_lead_days"] == 21
+    mcu = nodes["cmp_mcu"]
+    assert (mcu["unit_cost"], mcu["daily_usage"], mcu["restock_lead_days"]) == (4.5, 2000, 10)
+    assert (mcu["air_freight_cost_per_day"], mcu["air_freight_lead_days"]) == (3000, 3)
