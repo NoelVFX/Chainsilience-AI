@@ -48,10 +48,20 @@ export default function DashboardPage() {
 
       <UpdateCompanyModal open={editOpen} onClose={() => setEditOpen(false)} />
 
-      {ingest.data && (
-        <div className="mb-4 rounded-control border border-line bg-inset px-4 py-2.5 text-[12.5px] text-muted">
-          {ingest.data.message}
+      {ingest.isError ? (
+        <div
+          className="mb-4 rounded-control border px-4 py-2.5 text-[12.5px]"
+          style={{ background: "rgba(248,113,113,0.1)", borderColor: "rgba(248,113,113,0.35)", color: "#f87171" }}
+        >
+          Couldn&apos;t scan the news: {(ingest.error as Error)?.message ?? "unknown error"} New
+          disruptions still arrive automatically every 30 seconds.
         </div>
+      ) : (
+        ingest.data && (
+          <div className="mb-4 rounded-control border border-line bg-inset px-4 py-2.5 text-[12.5px] text-muted">
+            {ingest.data.message}
+          </div>
+        )
       )}
 
       {isError && !data ? (

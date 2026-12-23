@@ -20,6 +20,7 @@ from app.schemas.domain import (
     ActionColumn,
     MoveActionRequest,
 )
+from app.services.impact import NOT_ON_FILE
 from app.services.risk_scoring import RiskScoringService
 
 logger = get_logger(__name__)
@@ -164,8 +165,9 @@ def _apply_mitigation_effect(
                 custs = int(m2.group(1))
                 new_custs = max(1, round(custs * (1 - pct * 0.5)))
                 tile["value"] = str(new_custs)
-        elif "Revenue at Risk" in label:
-            # Already updated via risk.revenue_at_risk; keep tile in sync
+        elif "Revenue at Risk" in label and val != NOT_ON_FILE:
+            # Already updated via risk.revenue_at_risk; keep tile in sync. An
+            # unknown revenue stays "Not on file" rather than turning into $0.
             from app.services.dashboard import _fmt_money
             tile["value"] = _fmt_money(risk.revenue_at_risk)
 

@@ -9,6 +9,7 @@ from app.core.constants import severity_color, severity_label
 from app.core.timeutil import relative_time
 from app.db.session import get_session
 from app.models.entities import Action, NewsItem, NodeType, Risk
+from app.services.impact import revenue_label
 from app.repositories import ActionRepository, EmailDraftRepository, EventRepository, RiskRepository, TwinRepository
 from app.schemas.domain import (
     EmailRequest,
@@ -26,12 +27,10 @@ router = APIRouter(prefix="/risks", tags=["risks"])
 
 
 def _card(r: Risk) -> RiskCard:
-    from app.services.dashboard import _fmt_money  # local import avoids cycle
-
     return RiskCard(
         id=r.id, title=r.title, supplier=r.supplier,
         severity=severity_label(r.severity), severity_color=severity_color(r.severity),
-        impact=f"{_fmt_money(r.revenue_at_risk)} at risk", time=relative_time(r.created_at),
+        impact=revenue_label(r), time=relative_time(r.created_at),
     )
 
 

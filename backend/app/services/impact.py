@@ -32,6 +32,25 @@ def _num(value) -> float | None:
         return None
 
 
+def revenue_on_file(risk) -> bool:
+    """False when the risk's revenue couldn't be computed (stored as 0).
+
+    The impact tile records whether revenue was known; risks without tiles
+    (older data) fall back to the stored number.
+    """
+    for tile in getattr(risk, "impact", None) or []:
+        if tile.get("label") == "Revenue at Risk":
+            return tile.get("value") != NOT_ON_FILE
+    return True
+
+
+def revenue_label(risk) -> str:
+    """Short revenue text for risk cards: '$1.2M at risk' or 'Revenue not on file'."""
+    if not revenue_on_file(risk):
+        return "Revenue not on file"
+    return f"{_fmt_money(risk.revenue_at_risk)} at risk"
+
+
 class ImpactService:
     def predict(self, match: Match, graph: TwinGraph, score: int) -> tuple[list[dict], float]:
         """Return (impact_tiles, revenue_at_risk). Revenue is 0 when unknown."""

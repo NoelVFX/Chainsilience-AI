@@ -1,6 +1,8 @@
 """News endpoints: recent feed + live ingestion through the AI pipeline."""
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, BackgroundTasks, Depends
 from pydantic import BaseModel
 from sqlmodel import Session
@@ -8,10 +10,8 @@ from sqlmodel import Session
 from app.api.deps import get_current_company_id
 from app.core.timeutil import relative_time
 from app.db.session import get_session
-from app.repositories import CompanyRepository, NewsRepository
 from app.schemas.domain import NewsCard
 from app.services.news_engine import NewsEngine
-from app.services.pipeline import IntelligencePipeline
 
 router = APIRouter(prefix="/news", tags=["news"])
 
@@ -45,58 +45,33 @@ def recent_news(
 
 
 @router.post("/ingest", response_model=IngestResult)
-def ingest(
+async def ingest(
     background_tasks: BackgroundTasks,
     company_id: int = Depends(get_current_company_id),
-    session: Session = Depends(get_session),
 ) -> IngestResult:
-    """Pull the latest news and run each item through the full pipeline.
+    """Scrape the feeds now, then check recent news against the supply chain.
 
-    Demonstrates the live end-to-end flow: news → event → match → risk →
-    recommended actions. New matched risks appear on the dashboard immediately.
+    Only the scrape happens in the request: all feeds are fetched at once, so
+    it is bounded by one feed timeout (~8s). Running every headline through
+    the AI agents takes far longer than a browser will wait, so that part runs
+    as a background task over the recent news window (new headlines included);
+    the dashboard refreshes every few seconds and shows new disruptions as
+    they're made.
     """
+    from app.api.routers.company import _seed_risks_from_recent_news
+    from app.services import news_poller
     from app.services.ai.adapter import ai_client
 
-    news_repo = NewsRepository(session)
-    company = CompanyRepository(session).get(company_id)
-    pipeline = IntelligencePipeline(session, company=company)
-
-    collected = NewsEngine().collect()
-    new_risks: list[int] = []
-    matched = 0
-    new_count = 0
-    unreliable = 0  # dropped by the Verifier agent
-    irrelevant = 0  # dropped by the Relevance agent (or unbound supplier path)
-    for item in collected:
-        # Skip items already stored (de-dupe on repeated ingest).
-        if (item.url and news_repo.get_by_url(item.url)) or (
-            not item.url and news_repo.exists_title(item.title)
-        ):
-            continue
-        item = news_repo.add(item)
-        new_count += 1
-        result = pipeline.process(company_id, item)
-        if result.filter_stage == "verifier":
-            unreliable += 1
-        elif result.filtered:
-            irrelevant += 1
-        if result.matched and result.risk:
-            matched += 1
-            new_risks.append(result.risk.id)
-
-    # New matched risks change the company's corpus — re-index for RAG.
-    if new_risks:
-        from app.services.rag_company import get_company_rag
-
-        background_tasks.add_task(get_company_rag().reindex, company_id)
+    scraped = await NewsEngine().collect_async(limit=120)
+    new_ids = await asyncio.to_thread(news_poller._persist_new, scraped)
+    background_tasks.add_task(_seed_risks_from_recent_news, company_id, True)
 
     msg = (
-        f"Scraped {len(collected)} headline(s); {new_count} were new. The Verifier "
-        f"dropped {unreliable} as unreliable/unsupported; the Relevance agent dropped "
-        f"{irrelevant} as not touching your supply-chain paths. {matched} "
-        f"relevant risk(s) were generated."
+        f"Scanned {len(scraped)} headline(s); {len(new_ids)} were new. Checking recent "
+        "news against your supply chain now; new disruptions will appear here within a "
+        "minute or two."
     )
     return IngestResult(
-        ingested=new_count, filtered=unreliable + irrelevant, matched=matched,
-        new_risks=new_risks, provider=ai_client.provider, message=msg,
+        ingested=len(new_ids), filtered=0, matched=0,
+        new_risks=[], provider=ai_client.provider, message=msg,
     )

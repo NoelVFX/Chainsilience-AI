@@ -9,6 +9,7 @@ from __future__ import annotations
 from app.core.constants import severity_color, severity_label
 from app.core.timeutil import relative_time
 from app.models.entities import ActionStatus, Company, Severity
+from app.services.impact import NOT_ON_FILE, revenue_label, revenue_on_file
 from app.repositories import (
     ActionRepository,
     CompanyRepository,
@@ -69,15 +70,39 @@ class DashboardService:
             overall = 0
         avg_score = overall
         critical = sum(1 for r in active if r.severity == Severity.CRITICAL)
-        revenue = sum(r.revenue_at_risk for r in active)
         products = self._distinct_products(active)
         dq = company.data_quality_score if company else 0
         return [
             {"label": "Overall Risk Score", "value": str(avg_score), "sub": "worst risk weighted 40%"},
             {"label": "Active Disruptions", "value": str(len(active)), "sub": f"{critical} critical"},
-            {"label": "Revenue at Risk", "value": _fmt_money(revenue), "sub": f"across {products} products" if products else "no affected products on file"},
+            self._revenue_kpi(active, products),
             {"label": "Data Quality Score", "value": f"{dq}%", "sub": "key supplier facts on file"},
         ]
+
+    @staticmethod
+    def _revenue_kpi(risks, products: int) -> dict:
+        """Sum only revenue that is actually known; say so when some isn't.
+
+        A risk whose revenue couldn't be computed stores 0, so a plain sum
+        would show "$0" as if nothing were at risk.
+        """
+        known = [r for r in risks if revenue_on_file(r)]
+        missing = len(risks) - len(known)
+        across = f"across {products} products" if products else "no affected products on file"
+        if risks and not known:
+            return {
+                "label": "Revenue at Risk",
+                "value": NOT_ON_FILE,
+                "sub": "add monthly_revenue and dependency_share to your CSV",
+            }
+        sub = across
+        if missing:
+            sub = f"{missing} disruption{'s' if missing != 1 else ''} without revenue on file"
+        return {
+            "label": "Revenue at Risk",
+            "value": _fmt_money(sum(r.revenue_at_risk for r in known)),
+            "sub": sub,
+        }
 
     @staticmethod
     def _distinct_products(risks) -> int:
@@ -95,7 +120,7 @@ class DashboardService:
             "supplier": r.supplier,
             "severity": severity_label(r.severity),
             "severity_color": severity_color(r.severity),
-            "impact": f"{_fmt_money(r.revenue_at_risk)} at risk",
+            "impact": revenue_label(r),
             "time": relative_time(r.created_at),
         }
 
