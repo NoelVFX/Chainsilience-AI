@@ -195,6 +195,8 @@ export function useUploadTwinCsv() {
         edges_inferred: number;
         problems: string[];
         data_quality_score: number;
+        countries?: string;
+        primary_products?: string;
       }>(
         "/company/twin/upload",
         form,

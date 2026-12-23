@@ -136,3 +136,13 @@ def test_template_upload_stores_the_mitigation_figures(session, company):
     mcu = nodes["cmp_mcu"]
     assert (mcu["unit_cost"], mcu["daily_usage"], mcu["restock_lead_days"]) == (4.5, 2000, 10)
     assert (mcu["air_freight_cost_per_day"], mcu["air_freight_lead_days"]) == (3000, 3)
+
+
+def test_upload_sets_countries_and_products_from_the_file(session, company):
+    # Declared "Japan" only; the file adds Chile. News is matched against the
+    # declared countries, so they must follow the file.
+    _upload(session, company.id, CSV_B + "prd_y,product,Board Y,USA,,cmp_chip\n")
+    session.refresh(company)
+    assert company.countries == "Chile, USA"
+    assert company.primary_products == "Board Y"
+    assert company.name == "Test Co" and company.industry == "Semiconductors"

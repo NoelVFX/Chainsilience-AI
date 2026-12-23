@@ -240,7 +240,7 @@ async def upload_twin_csv(
     stated, problems = builder.add_relationships(company_id, relationships)
     inferred = builder.autowire_edges(company_id)
 
-    company = CompanyRepository(session).get(company_id)
+    synced = _sync_profile_from_twin(session, company_id)
     dq = _refresh_data_quality(session, company_id)
 
     # Re-index the enriched twin for RAG (best-effort, off the request path).
@@ -260,6 +260,41 @@ async def upload_twin_csv(
         "edges_inferred": inferred,
         "problems": problems[:20],
         "data_quality_score": dq,
+        "countries": synced["countries"],
+        "primary_products": synced["primary_products"],
+    }
+
+
+def _sync_profile_from_twin(session: Session, company_id: int) -> dict:
+    """Make the profile's countries and products match the uploaded file.
+
+    News is only matched against the declared countries of operation, so a
+    supply chain in countries the profile doesn't list would never get alerts.
+    The file describes the whole supply chain, so its countries and products
+    replace the declared ones (a field the file leaves empty is kept).
+    """
+    from app.core.geography import canonical
+
+    companies = CompanyRepository(session)
+    company = companies.get(company_id)
+    nodes = TwinRepository(session).nodes(company_id)
+    countries: list[str] = []
+    seen: set[str] = set()
+    for n in nodes:
+        country = (n.country or "").strip()
+        if country and country.lower() != "global" and canonical(country) not in seen:
+            seen.add(canonical(country))
+            countries.append(country)
+    products = [n.name for n in nodes if n.type == NodeType.PRODUCT]
+    if company is not None:
+        if countries:
+            company.countries = ", ".join(countries)
+        if products:
+            company.primary_products = ", ".join(products)
+        companies.update(company)
+    return {
+        "countries": company.countries if company else "",
+        "primary_products": company.primary_products if company else "",
     }
 
 

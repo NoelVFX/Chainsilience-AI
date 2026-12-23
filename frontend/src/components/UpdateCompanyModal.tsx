@@ -11,6 +11,8 @@ interface UploadSummary {
   created: number;
   edges_created: number;
   problems: string[];
+  countries: string;
+  products: string;
 }
 
 interface Props {
@@ -89,7 +91,13 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
       // is rejected, the current supply chain map is left as it was.
       await rebuild.mutateAsync({ ...form, has_csv: true });
       const res = await upload.mutateAsync(file);
-      setSummary({ created: res.created, edges_created: res.edges_created, problems: res.problems ?? [] });
+      setSummary({
+        created: res.created,
+        edges_created: res.edges_created,
+        problems: res.problems ?? [],
+        countries: res.countries ?? "",
+        products: res.primary_products ?? "",
+      });
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "Could not update your company data.");
     } finally {
@@ -135,6 +143,13 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
                 {summary.created} entries and {summary.edges_created} links imported. Risks are
                 being rebuilt from recent news and will appear on the dashboard shortly.
               </div>
+              {(summary.countries || summary.products) && (
+                <div className="mt-2 text-muted">
+                  Your profile now follows the file.
+                  {summary.countries && <> Countries of operation: {summary.countries}.</>}
+                  {summary.products && <> Primary products: {summary.products}.</>}
+                </div>
+              )}
             </div>
             {summary.problems.length > 0 && (
               <div className="mt-4 text-[12.5px] text-muted">
