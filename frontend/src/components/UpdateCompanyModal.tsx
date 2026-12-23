@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { EarthLoader } from "@/components/EarthLoader";
 import { ApiError } from "@/lib/api";
 import { useCompany, useRebuildCompany, useUploadTwinCsv } from "@/lib/hooks";
-import { checkSupplyChainCsv } from "@/lib/supplyChainCsv";
+import { checkSupplyChainCsv, profileFromSupplyChainCsv } from "@/lib/supplyChainCsv";
 
 interface UploadSummary {
   created: number;
@@ -247,8 +247,22 @@ export function UpdateCompanyModal({ open, onClose }: Props) {
                 className="hidden"
                 onClick={(e) => (e.currentTarget.value = "")}
                 onChange={(e) => {
-                  setFile(e.target.files?.[0] ?? null);
+                  const picked = e.target.files?.[0] ?? null;
+                  setFile(picked);
                   setError(null);
+                  // Show the countries and products the file describes right
+                  // away; the upload saves them to the profile.
+                  if (picked) {
+                    profileFromSupplyChainCsv(picked)
+                      .then(({ countries, products }) =>
+                        setForm((f) => ({
+                          ...f,
+                          countries: countries || f.countries,
+                          primary_products: products || f.primary_products,
+                        })),
+                      )
+                      .catch(() => {});
+                  }
                 }}
               />
             </label>

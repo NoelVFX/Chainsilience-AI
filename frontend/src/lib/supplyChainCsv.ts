@@ -21,3 +21,32 @@ export async function checkSupplyChainCsv(file: File): Promise<string | null> {
   if (lines.length < 2) return `The CSV has a header but no rows. ${TEMPLATE_HINT}`;
   return null;
 }
+
+/**
+ * The countries and product names a supply-chain CSV describes, so the
+ * profile can show them as soon as the file is picked. The server sets the
+ * same fields from the file on upload.
+ */
+export async function profileFromSupplyChainCsv(
+  file: File,
+): Promise<{ countries: string; products: string }> {
+  const text = (await file.text()).replace(/^\uFEFF/, "");
+  const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
+  const cells = (line: string) => line.split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+  const header = lines.length ? cells(lines[0]).map((h) => h.toLowerCase()) : [];
+  const [iType, iName, iCountry] = ["type", "name", "country"].map((c) => header.indexOf(c));
+  const countries: string[] = [];
+  const products: string[] = [];
+  for (const line of lines.slice(1)) {
+    const row = cells(line);
+    const country = iCountry >= 0 ? row[iCountry] ?? "" : "";
+    if (country && country.toLowerCase() !== "global"
+        && !countries.some((c) => c.toLowerCase() === country.toLowerCase())) {
+      countries.push(country);
+    }
+    if (iType >= 0 && iName >= 0 && (row[iType] ?? "").toLowerCase() === "product" && row[iName]) {
+      products.push(row[iName]);
+    }
+  }
+  return { countries: countries.join(", "), products: products.join(", ") };
+}
