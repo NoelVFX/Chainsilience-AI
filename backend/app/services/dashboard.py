@@ -73,10 +73,10 @@ class DashboardService:
         products = self._distinct_products(active)
         dq = company.data_quality_score if company else 0
         return [
-            {"label": "Overall Risk Score", "value": str(avg_score), "sub": "+12 vs last week"},
+            {"label": "Overall Risk Score", "value": str(avg_score), "sub": "worst risk weighted 40%"},
             {"label": "Active Disruptions", "value": str(len(active)), "sub": f"{critical} critical"},
-            {"label": "Revenue at Risk", "value": _fmt_money(revenue), "sub": f"across {products} products"},
-            {"label": "Data Quality Score", "value": f"{dq}%", "sub": "Digital Twin coverage"},
+            {"label": "Revenue at Risk", "value": _fmt_money(revenue), "sub": f"across {products} products" if products else "no affected products on file"},
+            {"label": "Data Quality Score", "value": f"{dq}%", "sub": "key supplier facts on file"},
         ]
 
     @staticmethod
@@ -86,7 +86,7 @@ class DashboardService:
             for node in r.chain:
                 if node.startswith("Product:"):
                     products.add(node)
-        return max(len(products), min(len(risks), 6)) or 1
+        return len(products)
 
     def _risk_card(self, r) -> dict:
         return {

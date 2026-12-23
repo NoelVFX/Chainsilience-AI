@@ -306,7 +306,7 @@ function ChapterHead({ chapter, index }: { chapter: OrbitChapter; index: number 
           style={{ borderColor: "rgba(91,141,239,0.28)", background: "rgba(91,141,239,0.07)" }}
         >
           <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />
-          Powered by NVIDIA Nemotron
+          AI risk reasoning with a deterministic fallback
         </span>
       )}
       {/* Both headlines are measured to break at two lines, and are capped by

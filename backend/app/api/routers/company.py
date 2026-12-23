@@ -22,7 +22,7 @@ from app.repositories import (
 from app.schemas.domain import CompanyResponse, OnboardingRequest
 from app.services.digital_twin import DigitalTwinService
 from app.services.rag_company import get_company_rag
-from app.services.twin_builder import TwinBuilder
+from app.services.twin_builder import RELATION_COLUMNS, TwinBuilder, data_quality
 
 router = APIRouter(prefix="/company", tags=["company"])
 
@@ -55,22 +55,31 @@ def onboarding(
     company.countries = payload.countries
     company.risk_tolerance = payload.risk_tolerance
     company.primary_products = payload.primary_products
-    company.data_quality_score = company.data_quality_score or 60
     company = companies.update(company)
 
     if not user.company_id:
         user.company_id = company.id
         UserRepository(session).add(user)
 
-    # First-time: bootstrap the twin. Re-onboarding with a changed country/product
-    # profile: rebuild it so the twin's asset geography reflects the new profile
-    # (and stale suppliers/risks from the old countries are cleared) — otherwise
-    # relevance would keep matching news for countries the user no longer operates in.
+    # When the client is about to upload the company's CSV, don't build a
+    # placeholder twin first: risks would be generated against invented
+    # suppliers before the real ones arrive. The upload builds the twin and
+    # starts risk generation itself.
+    if payload.has_csv:
+        _refresh_data_quality(session, company.id)
+        return CompanyResponse.model_validate(companies.get(company.id))
+
+    # First-time: bootstrap a placeholder twin. Re-onboarding with a changed
+    # country/product profile: rebuild it so the twin's asset geography reflects
+    # the new profile (and stale suppliers/risks from the old countries are
+    # cleared) — otherwise relevance would keep matching news for countries the
+    # user no longer operates in.
     twin_repo = TwinRepository(session)
     if not twin_repo.nodes(company.id):
         TwinBuilder(session).bootstrap_from_profile(company)
     elif payload.countries != prev_countries or payload.primary_products != prev_products:
         _rebuild_twin(session, company)
+    _refresh_data_quality(session, company.id)
 
     # Index the freshly-built company data for RAG (best-effort, off the request).
     background_tasks.add_task(get_company_rag().reindex, company.id)
@@ -80,7 +89,7 @@ def onboarding(
     # populated immediately, instead of waiting for the next fresh article.
     background_tasks.add_task(_seed_risks_from_recent_news, company.id, force=True)
 
-    return CompanyResponse.model_validate(company)
+    return CompanyResponse.model_validate(companies.get(company.id))
 
 
 @router.post("/rebuild", response_model=CompanyResponse)
@@ -110,6 +119,8 @@ def rebuild_company(
     company = companies.update(company)
 
     _rebuild_twin(session, company)
+    _refresh_data_quality(session, company.id)
+    company = companies.get(company.id)
 
     # Re-index RAG and re-create the Neo4j graph (best-effort, off the request).
     background_tasks.add_task(get_company_rag().reindex, company.id)
@@ -140,13 +151,29 @@ async def upload_twin_csv(
 ) -> dict:
     """Ingest a CSV of supply-chain nodes to build the Digital Twin.
 
-    Expected columns (header row, case-insensitive): key,type,name,country.
-    A tolerant parser — unknown types are skipped and reported.
+    Columns (header row, case-insensitive): ``key,type,name,country`` plus
+    optional numeric attributes (dependency_share, alt_suppliers,
+    coverage_days, monthly_revenue, …) and optional relationship columns that
+    say who feeds what, each a ";"-separated list of keys:
+
+    * ``supplies``    on supplier rows — the components (or products) it supplies
+    * ``requires``    on product rows  — the components the product needs
+    * ``produces``    on factory rows  — the products made there
+    * ``delivers_to`` on factory rows  — the customers it ships to
+
+    Relationships that aren't given are inferred and flagged as such.
+    Uploading real data replaces the placeholder twin built from the profile.
     """
-    raw = (await file.read()).decode("utf-8", errors="ignore")
+    raw = (await file.read()).decode("utf-8-sig", errors="ignore")
     reader = csv.DictReader(io.StringIO(raw))
     twin = TwinRepository(session)
+    builder = TwinBuilder(session)
+    removed = builder.remove_placeholders(company_id)
+    if removed:
+        # Risks built on placeholder suppliers would now point at nothing.
+        _clear_derived(session, company_id)
     created, skipped = 0, 0
+    relationships: list[tuple[str, str, str]] = []
     # Optional numeric attribute columns understood by the risk engine.
     numeric_attrs = (
         "dependency_share", "lead_time_days", "reliability", "risk", "alt_suppliers",
@@ -174,25 +201,37 @@ async def upload_twin_csv(
         twin.add_node(
             Node(company_id=company_id, key=key, type=node_type,
                  name=row.get("name", key), country=row.get("country", ""),
-                 attributes=attributes)
+                 location=row.get("country", ""), attributes=attributes)
         )
         created += 1
+        for column in RELATION_COLUMNS:
+            if row.get(column):
+                relationships.append((key, column, row[column]))
 
-    # Auto-wire edges by node-type convention so the uploaded twin is connected.
-    edges_made = TwinBuilder(session).autowire_edges(company_id)
+    # Stated relationships first; then infer only the kinds that weren't given.
+    stated, problems = builder.add_relationships(company_id, relationships)
+    inferred = builder.autowire_edges(company_id)
 
-    # Uploading real data lifts the data-quality score.
     company = CompanyRepository(session).get(company_id)
-    company.data_quality_score = min(99, max(company.data_quality_score, 80) + created)
-    CompanyRepository(session).update(company)
+    dq = _refresh_data_quality(session, company_id)
 
     # Re-index the enriched twin for RAG (best-effort, off the request path).
     background_tasks.add_task(get_company_rag().reindex, company_id)
     # Mirror the enriched twin into the Neo4j knowledge graph (no-op if unset).
     background_tasks.add_task(_sync_graph_store, company_id)
+    # Generate risks against the real twin now that it exists.
+    background_tasks.add_task(_seed_risks_from_recent_news, company_id, force=True)
 
-    return {"created": created, "skipped": skipped, "edges_created": edges_made,
-            "data_quality_score": company.data_quality_score}
+    return {
+        "created": created,
+        "skipped": skipped,
+        "placeholders_removed": removed,
+        "edges_created": stated + inferred,
+        "edges_stated": stated,
+        "edges_inferred": inferred,
+        "problems": problems[:20],
+        "data_quality_score": dq,
+    }
 
 
 @router.get("/risk-diagnostics")
@@ -235,7 +274,7 @@ def risk_diagnostics(
                 stage, reason = "relevance", r.reason
             else:
                 ev = ex.extract(n)
-                mt = m.match(ev, graph)
+                mt = m.match(ev, graph, text=f"{n.title}\n{n.body}", named_assets=r.matched)
                 if mt is None:
                     stage, reason = "match", f"no supplier for country={ev.country!r}"
                 else:
@@ -300,13 +339,29 @@ def _rebuild_twin(session: Session, company: Company) -> None:
     then bootstraps a fresh twin from the current profile. No synthetic starter
     risks are seeded; risks come only from real scraped news via the pipeline.
     """
-    cid = company.id
+    _clear_derived(session, company.id)
+    TwinRepository(session).clear(company.id)
+    TwinBuilder(session).bootstrap_from_profile(company)
+
+
+def _clear_derived(session: Session, cid: int) -> None:
+    """Delete a company's risks and everything hanging off them, FK-safe."""
     FeedbackRepository(session).clear(cid)
     EmailDraftRepository(session).clear(cid)
     ActionRepository(session).clear(cid)
     RiskRepository(session).clear(cid)
-    TwinRepository(session).clear(cid)
-    TwinBuilder(session).bootstrap_from_profile(company)
+
+
+def _refresh_data_quality(session: Session, company_id: int) -> int:
+    """Recompute the Data Quality Score from what is actually on file."""
+    twin = TwinRepository(session)
+    score = data_quality(twin.nodes(company_id), twin.edges(company_id))
+    companies = CompanyRepository(session)
+    company = companies.get(company_id)
+    if company is not None and company.data_quality_score != score:
+        company.data_quality_score = score
+        companies.update(company)
+    return score
 
 
 def _sync_graph_store(company_id: int) -> None:

@@ -134,7 +134,7 @@ export function useRegister() {
 
 export function useOnboarding() {
   return useMutation({
-    mutationFn: (payload: Record<string, string>) =>
+    mutationFn: (payload: Record<string, string | boolean>) =>
       api.post("/company/onboarding", payload),
   });
 }
@@ -183,7 +183,13 @@ export function useUploadTwinCsv() {
     mutationFn: (file: File) => {
       const form = new FormData();
       form.append("file", file);
-      return api.upload<{ created: number; edges_created: number; data_quality_score: number }>(
+      return api.upload<{
+        created: number;
+        edges_created: number;
+        edges_inferred: number;
+        problems: string[];
+        data_quality_score: number;
+      }>(
         "/company/twin/upload",
         form,
       );

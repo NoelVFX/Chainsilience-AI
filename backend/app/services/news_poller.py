@@ -74,6 +74,15 @@ def _process_company(company_id: int, countries: str, item_ids: list[int]) -> in
             res = pipeline.process(company_id, news)
             if res.matched and res.risk:
                 made += 1
+    if made:
+        # Keep the company's RAG index current: scenario prompts retrieve from
+        # it, and it was otherwise only rebuilt on onboarding/upload.
+        try:
+            from app.services.rag_company import get_company_rag
+
+            get_company_rag().reindex(company_id)
+        except Exception:  # noqa: BLE001 — retrieval freshness is best-effort
+            logger.warning("RAG reindex after new risks failed for %s.", company_id, exc_info=True)
     return made
 
 

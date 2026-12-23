@@ -13,7 +13,7 @@ control, strike, disaster, port closure, …). This keeps out generic
 country-level noise while catching, e.g., "war in Iran" when the company keeps a
 wafer warehouse in Iran.
 
-Uses the LLM (Nemotron) when configured; otherwise a transparent, tiered
+Uses the configured LLM when one is live; otherwise a transparent, tiered
 entity/geo match against the twin profile so it always runs offline.
 """
 from __future__ import annotations
@@ -62,6 +62,15 @@ _OFF_TOPIC = (
     # crime / justice / personal
     "jail", "prison", "arrest", "deport", "police", "murder", "smuggl",
     "kidnap", "hostage", "convicted", "sentenced", "freed",
+)
+
+# When the story NAMES one of the company's assets, these also count as a
+# disruption: the ambiguity that keeps them out of the geography-only path
+# ("animal attack", "fired coach") doesn't apply to "Fire at Albemarle refinery".
+_ASSET_DISRUPTION = _DISRUPTION + (
+    "fire", "blaze", "attack", "conflict", "damage", "idle", "cut", "slash",
+    "warn", "force majeure", "surge", "spike", "soar", "jump", "plunge", "evacuate",
+    "collapse", "accident", "leak", "fine", "probe", "investigation", "lawsuit",
 )
 
 # Commodity terms that broaden matching beyond exact component names.
@@ -184,6 +193,20 @@ class RelevanceAgent:
 
         strong = sorted(set(strong))
         geo = sorted(set(geo))
+        # Naming an asset is not enough on its own: "TSMC reports record profit"
+        # or "Shin-Etsu CEO interview" touch a supplier but disrupt nothing.
+        # Require a disruption word anywhere in the story for the asset path.
+        full = f"{news.title} {news.body}".lower()
+        asset_disruption = [
+            d for d in _ASSET_DISRUPTION
+            if re.search(r"\b" + re.escape(d) + r"(?:s|es|ed|d|ing)?\b", full)
+        ]
+        if strong and not asset_disruption:
+            return RelevanceVerdict(
+                False, 0.55,
+                f"Mentions {strong[0]} but reports no disruption to it.",
+                strong, "heuristic",
+            )
 
         # A human-interest story (casualty/disaster or crime/justice) is not a
         # supply-chain disruption even if it names a disruption word in a

@@ -19,6 +19,9 @@ class OnboardingRequest(BaseModel):
     countries: str = ""
     risk_tolerance: str = "Balanced"
     primary_products: str = ""
+    # True when the client will upload the company's CSV right after this call:
+    # skip the placeholder twin so no risks are built on invented suppliers.
+    has_csv: bool = False
 
 
 class CompanyResponse(BaseModel):
