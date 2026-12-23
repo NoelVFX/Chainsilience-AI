@@ -123,32 +123,10 @@ def debug_rag() -> dict:
     return {"available": get_company_rag().available(), "embed_model": EMBED_MODEL}
 
 
-@app.get("/debug/scenario/{risk_id}", tags=["debug"])
-def debug_scenario(risk_id: int) -> dict:
-    """Debug scenario generation for a specific risk."""
-    from app.db.session import get_session
-    from app.repositories import RiskRepository, TwinRepository
-    from app.services.scenario import ScenarioService
-    
-    with next(get_session()) as session:
-        risk = RiskRepository(session).get(risk_id)
-        if not risk:
-            return {"error": "Risk not found"}
-        
-        twin_repo = TwinRepository(session)
-        scenario_service = ScenarioService()
-        scenarios = scenario_service.simulate(
-            risk,
-            twin_nodes=twin_repo.nodes(risk.company_id),
-            twin_edges=twin_repo.edges(risk.company_id),
-        )
-        
-        return {
-            "risk_id": risk_id,
-            "event_type": scenario_service._infer_event_type(risk),
-            "scenarios": scenarios,
-            "source": scenarios[0]["source"] if scenarios else "none",
-        }
+# Scenario generation is served only by the authenticated, company-scoped
+# GET /api/v1/scenarios/{risk_id}. Do not add an unauthenticated variant: risk
+# ids are sequential, so one would expose every tenant's supply chain and let
+# anyone trigger paid LLM calls.
 
 
 # --- Versioned API ----------------------------------------------------------
